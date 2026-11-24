@@ -4836,7 +4836,7 @@ function _bpSectionPreview(s){
     case 'video': return '<div class="bpe-ph" style="height:130px">▶ Vidéo</div>';
     case 'buttons': return '<span style="display:inline-block;background:var(--blue);color:#fff;font-size:12px;font-weight:600;padding:8px 18px;border-radius:7px">'+_escAdm((c.buttons&&c.buttons[0]&&c.buttons[0].label)||'Bouton')+'</span>';
     case 'separator': return '<div style="border-top:'+(c.line?'1px solid var(--border)':'1px dashed var(--border)')+';margin:6px 0"></div>';
-    case 'html': return '<div style="font-family:\'IBM Plex Mono\';font-size:11px;background:var(--bg);padding:8px;border-radius:6px;color:var(--text3)">&lt;/&gt; HTML personnalisé</div>';
+    case 'html': return '<div style="font-family:\'IBM Plex Mono\';font-size:11px;background:var(--bg);padding:8px;border-radius:6px;color:var(--text3)">&lt;/&gt; HTML personnalisé'+(c.connectedOnly?' (connexion requise)':'')+'</div>';
     case 'live':{
       const ch=_bpChannelName(c.channel||'main');
       return '<div style="font-size:10px;font-weight:600;color:var(--violet);background:#F3E8FF;padding:2px 8px;border-radius:5px;display:inline-block;margin-bottom:6px">📡 Canal : '+_escAdm(ch)+'</div><div class="bpe-ph" style="height:56px;justify-content:flex-start;padding:0 12px">Fil live (source partagée)</div>';
@@ -5337,7 +5337,9 @@ function _bpContentFieldsHtml(s){
       return '<div class="bpe-fld"><label>Hauteur (px)</label><input type="number" value="'+(c.height!=null?c.height:24)+'" onchange="_bpSetCt(\'height\',this.value)"></div>'
         +'<div class="bpe-toggle"><span>Afficher un trait</span><label class="sw"><input type="checkbox" '+(c.line?'checked':'')+' onchange="_bpSetCt(\'line\',this.checked)"><span class="tr"></span><span class="kn"></span></label></div>';
     case 'html':
-      return '<div class="bpe-fld"><label>Code HTML / CSS</label><textarea rows="8" style="font-family:\'IBM Plex Mono\';font-size:12px" onchange="_bpSetCt(\'html\',this.value)" placeholder="&lt;div&gt;…&lt;/div&gt;">'+_escAdm(c.html||'')+'</textarea></div>';
+      return '<div class="bpe-fld"><label>Code HTML / CSS</label><textarea rows="8" style="font-family:\'IBM Plex Mono\';font-size:12px" onchange="_bpSetCt(\'html\',this.value)" placeholder="&lt;div&gt;…&lt;/div&gt;">'+_escAdm(c.html||'')+'</textarea></div>'
+        + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:10px"><input type="checkbox" '+(c.connectedOnly?'checked':'')+' onchange="_bpSetCt(\'connectedOnly\',this.checked)"> Visible seulement par les personnes connectées</label>'
+        + '<div class="bpe-fld" style="margin-top:8px"><label>Message de verrouillage (facultatif)</label><input value="'+_escAdm(c.lockMsg||'')+'" placeholder="Connectez-vous pour afficher ce contenu." onchange="_bpSetCt(\'lockMsg\',this.value)"></div>';
     case 'live':{
       const ev=_bpCurrentEv();
       const chans=(ev.liveChannels&&ev.liveChannels.length)?ev.liveChannels:[{id:'main',name:'Principal'}];
