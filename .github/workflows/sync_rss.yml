@@ -2,14 +2,25 @@ name: 📡 Sync RSS → Firestore
 
 on:
   schedule:
-    # Toutes les 15 minutes
-    - cron: '*/15 * * * *'
+    # Toutes les 15 min, sur des minutes NON-rondes (2, 17, 32, 47).
+    # Les minutes rondes (0, 15, 30, 45) sont très demandées sur GitHub Actions
+    # et subissent donc les plus gros retards. Décaler évite cette surcharge.
+    - cron: '2,17,32,47 * * * *'
   workflow_dispatch:
-    # Déclenchement manuel depuis l'onglet Actions
+    # Déclenchement manuel depuis l'onglet Actions (toujours dispo en secours)
+
+concurrency:
+  # Un seul run à la fois. Les suivants attendent la fin du run en cours
+  # au lieu d'être lancés en parallèle (nécessaire à cause du mode burst
+  # qui peut durer jusqu'à ~4 min 30).
+  group: sync-rss
+  cancel-in-progress: false
 
 jobs:
   sync-rss:
     runs-on: ubuntu-latest
+    # 5 min — le mode burst du script s'arrête de lui-même à 4 min
+    # pour laisser de la marge au setup Python + install des dépendances.
     timeout-minutes: 5
 
     steps:
