@@ -1068,6 +1068,28 @@ var essentialData=[];
 var questionsData=[]; // #Q&A — questions du public (modération)
 var quizzesData=[]; // Quiz/sondages (liste)
 var articlesData=[];
+// Comparateur unique pour les articles — admin et front se synchronisent dessus.
+// Priorité : ordre manuel (champ `order`) puis date desc (created_at > date FR > imported_at).
+function _artDateVal(v){
+  if(!v) return 0;
+  if(v.toDate){ try{ return v.toDate().getTime(); }catch(e){} }
+  if(v.seconds) return v.seconds*1000;
+  var d=new Date(v); if(!isNaN(d)) return d.getTime();
+  // Date texte FR du type "5 nov. 2026"
+  var mois={'janv':0,'févr':1,'fevr':1,'mars':2,'avr':3,'mai':4,'juin':5,'juil':6,'août':7,'aout':7,'sept':8,'oct':9,'nov':10,'déc':11,'dec':11};
+  var m=String(v).toLowerCase().match(/(\d{1,2})\s+([a-zéûà.]+)\.?\s+(\d{4})/);
+  if(m){ var mo=mois[m[2].replace(/\.$/,'')]; if(mo!=null) return new Date(parseInt(m[3]),mo,parseInt(m[1]),12).getTime(); }
+  return 0;
+}
+function _artHasOrder(a){ return a && a.order!=null && a.order!=='' && !isNaN(parseInt(a.order)); }
+function _artDateOf(a){ return _artDateVal(a.created_at||a.date||a.imported_at); }
+function _artCmpDefault(a,b){
+  var ao=_artHasOrder(a), bo=_artHasOrder(b);
+  if(ao&&bo) return parseInt(a.order)-parseInt(b.order);
+  if(ao&&!bo) return -1;
+  if(!ao&&bo) return 1;
+  return _artDateOf(b)-_artDateOf(a);
+}
 var programmeData=[];
 var timelineData=[];
 var mediaData=[];
@@ -2159,7 +2181,7 @@ function subscribeSubCollections(){
       if(s.col==='citations') arr.sort((a,b)=>{ const ta=a.created_at?.toDate?a.created_at.toDate():new Date(a.created_at||0); const tb=b.created_at?.toDate?b.created_at.toDate():new Date(b.created_at||0); return tb-ta; });
       if(s.col==='rubriques'||s.col==='essential'||s.col==='timeline') arr.sort((a,b)=>(a.order||0)-(b.order||0));
       if(s.col==='programme') arr.sort((a,b)=>(a.day||'').localeCompare(b.day||'')||(a.order||0)-(b.order||0)||(a.time||'').localeCompare(b.time||''));
-      if(s.col==='articles') arr.sort((a,b)=>{ const ta=a.created_at?.toDate?a.created_at.toDate().getTime():(a.created_at?new Date(a.created_at).getTime():0); const tb=b.created_at?.toDate?b.created_at.toDate().getTime():(b.created_at?new Date(b.created_at).getTime():0); return tb-ta; });
+      if(s.col==='articles') arr.sort((a,b)=>_artCmpDefault(a,b));
       if(s.col==='videos') arr.sort((a,b)=>(a.order||0)-(b.order||0));
       if(s.col==='interviews') arr.sort((a,b)=>(a.order||0)-(b.order||0));
       if(s.col==='etapes') arr.sort((a,b)=>(a.order||0)-(b.order||0));
@@ -2183,7 +2205,7 @@ async function _loadColOnce(col, target, opts){
   try{
     const snap=await subCol(col).get();
     const arr=[]; snap.forEach(d=>arr.push({id:d.id,...d.data()}));
-    if(col==='articles') arr.sort((a,b)=>{ const ta=a.created_at?.toDate?a.created_at.toDate().getTime():(a.created_at?new Date(a.created_at).getTime():0); const tb=b.created_at?.toDate?b.created_at.toDate().getTime():(b.created_at?new Date(b.created_at).getTime():0); return tb-ta; });
+    if(col==='articles') arr.sort((a,b)=>_artCmpDefault(a,b));
     window[target]=arr;
     _loadedCols[col]=true;
     if(typeof updateBadges==='function') updateBadges();
@@ -7965,15 +7987,8 @@ function renderArticles(el){
   else{
     const _ev0=eventsData.find(e=>e.id===currentEventId)||{};
     const _hidden=Array.isArray(_ev0.hiddenArticles)?_ev0.hiddenArticles:[];
-    // Même tri que le front : ordre manuel d'abord, puis date décroissante
-    const _hasOrder=a=>(a&&a.order!=null&&a.order!==''&&!isNaN(parseInt(a.order)));
-    const _t=v=>(v&&v.toDate?v.toDate().getTime():(v?new Date(v).getTime():0));
-    const _arts=articlesData.slice().sort((a,b)=>{
-      const ao=_hasOrder(a),bo=_hasOrder(b);
-      if(ao&&bo)return parseInt(a.order)-parseInt(b.order);
-      if(ao&&!bo)return -1; if(!ao&&bo)return 1;
-      return _t(b.created_at||b.date)-_t(a.created_at||a.date);
-    });
+    // Même tri que le front : ordre manuel d'abord, puis date décroissante (created_at > date FR > imported_at).
+    const _arts=articlesData.slice().sort(_artCmpDefault);
     h+=`<div style="font-size:11px;color:var(--text3);margin-bottom:10px">Utilisez ▲▼ pour définir un ordre d'affichage manuel. Les articles sans ordre manuel restent classés par date.</div>`;
     _arts.forEach((a,idx)=>{
     const source=a.source==='rss'?'<span style="font-size:8px;background:#EFF6FF;color:#1D4ED8;padding:2px 6px;border-radius:3px;font-weight:700;margin-left:6px">RSS</span>':'';
