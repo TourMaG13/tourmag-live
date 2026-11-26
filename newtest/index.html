@@ -2171,11 +2171,18 @@ function _sortArticles(arr){
     if(m){ var mo=mois[m[2].replace(/\.$/,'')]; if(mo!=null) return new Date(parseInt(m[3]),mo,parseInt(m[1]),12).getTime(); }
     return 0;
   };
-  // Tri chronologique : du plus récent au plus ancien, sur la meilleure date disponible.
-  // (On se base sur la date de l'article ; le champ "order" historique est ignoré car
-  //  il n'était pas fiable chronologiquement.)
-  var dateOf = function(a){ return _t(a.created_at||a.date||a.imported_at); };
-  return arr.slice().sort(function(a,b){ return dateOf(b)-dateOf(a); });
+  // Priorité à l'ordre MANUEL défini dans l'admin (champ `order`, 0,1,2,…).
+  // Les articles sans ordre manuel passent après, triés par date desc.
+  // Même algo que l'admin — admin et front restent synchronisés.
+  var hasOrder = function(a){ return a && a.order!=null && a.order!=='' && !isNaN(parseInt(a.order)); };
+  var dateOf   = function(a){ return _t(a.created_at||a.date||a.imported_at); };
+  return arr.slice().sort(function(a,b){
+    var ao=hasOrder(a), bo=hasOrder(b);
+    if(ao && bo) return parseInt(a.order)-parseInt(b.order);
+    if(ao && !bo) return -1;
+    if(!ao && bo) return 1;
+    return dateOf(b)-dateOf(a);
+  });
 }
 
 function _mkPhaseTitle(event, activePhase, phases){
