@@ -352,6 +352,16 @@ def process_event(db, event_ref, event_data):
         except Exception as se:
             log.warning(f"   ⚠ Sauvegarde index impossible : {se}")
 
+    # Trace de la dernière sync (affichée dans l'admin) — 1 écriture
+    try:
+        event_ref.collection('_meta').document('last_sync').set({
+            'timestamp': firestore.SERVER_TIMESTAMP,
+            'source':    'github',
+            'imported':  total_imported
+        })
+    except Exception as e:
+        log.warning(f"   ⚠ Impossible d'écrire last_sync : {e}")
+
     return total_imported
 
 
