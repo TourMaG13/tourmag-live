@@ -2785,7 +2785,8 @@ var _liveAutoCurrentDelay = 0;  // mémorise la cadence active pour détecter un
 // Paramètres par défaut si l'event n'a pas (encore) de section rssSync
 const DEFAULT_RSS_SYNC = {
   enabled: true,
-  days: [],               // aucun jour par défaut → pas de plage de live
+  dateStart: '',          // YYYY-MM-DD ; vide = pas de plage de live
+  dateEnd:   '',          // YYYY-MM-DD ; vide = idem
   hourStart: '09:00',
   hourEnd:   '18:00',
   intervalLive:    20,    // minutes
@@ -2795,20 +2796,24 @@ function _getRssSyncCfg(ev){
   const c = (ev && ev.rssSync) || {};
   return {
     enabled:         c.enabled !== false,
-    days:            Array.isArray(c.days) ? c.days.map(Number) : DEFAULT_RSS_SYNC.days,
+    dateStart:       c.dateStart || DEFAULT_RSS_SYNC.dateStart,
+    dateEnd:         c.dateEnd   || DEFAULT_RSS_SYNC.dateEnd,
     hourStart:       c.hourStart || DEFAULT_RSS_SYNC.hourStart,
     hourEnd:         c.hourEnd   || DEFAULT_RSS_SYNC.hourEnd,
     intervalLive:    parseInt(c.intervalLive)    || DEFAULT_RSS_SYNC.intervalLive,
     intervalOffline: parseInt(c.intervalOffline) || DEFAULT_RSS_SYNC.intervalOffline
   };
 }
-// Renvoie true si l'instant présent est DANS la plage horaire définie pour le live.
-// Une plage sans jours cochés n'est jamais active.
+// Renvoie true si l'instant présent est DANS la plage date+horaire du live.
+// Une plage sans date de début OU de fin n'est jamais active.
 function _inLiveWindow(cfg){
-  if (!cfg.days || !cfg.days.length) return false;
+  if (!cfg.dateStart || !cfg.dateEnd) return false;
   const now = new Date();
-  const dow = now.getDay(); // 0=dim ... 6=sam
-  if (!cfg.days.includes(dow)) return false;
+  // Date du jour local au format YYYY-MM-DD (comparable lexicographiquement)
+  const pad = n => String(n).padStart(2,'0');
+  const today = now.getFullYear() + '-' + pad(now.getMonth()+1) + '-' + pad(now.getDate());
+  if (today < cfg.dateStart || today > cfg.dateEnd) return false;
+  // On est un jour du live → on vérifie la tranche horaire
   const [hs,ms] = (cfg.hourStart||'00:00').split(':').map(Number);
   const [he,me] = (cfg.hourEnd||'23:59').split(':').map(Number);
   const nowMin   = now.getHours()*60 + now.getMinutes();
@@ -8025,10 +8030,36 @@ var rssFeeds=[]; // [{url, label}] stocké dans event doc → rssFeeds[]
 var rssFetchedArticles=[]; // articles récupérés via RSS (non persistés, fetch à la volée)
 var rssFetching=false;
 
+// Résumé lisible de la plage configurée, affiché sous les champs
+function _rssSyncWindowSummary(cfg){
+  if (!cfg.dateStart || !cfg.dateEnd) {
+    return '<div style="font-size:12px;color:var(--amber);margin-top:10px;padding:8px 10px;background:#FFFBEB;border:1px solid #FDE68A;border-radius:6px">⚠️ Dates non définies — aucune plage de live active.</div>';
+  }
+  // Formatage FR des dates
+  const months = ['janv.','févr.','mars','avr.','mai','juin','juil.','août','sept.','oct.','nov.','déc.'];
+  const parse = s => { const [y,m,d] = s.split('-').map(Number); return new Date(y, m-1, d); };
+  const fmt = d => d.getDate() + ' ' + months[d.getMonth()] + ' ' + d.getFullYear();
+  const dFrom = parse(cfg.dateStart);
+  const dTo   = parse(cfg.dateEnd);
+  if (isNaN(dFrom) || isNaN(dTo)) return '';
+  const sameDay = cfg.dateStart === cfg.dateEnd;
+  const sameMonth = dFrom.getMonth() === dTo.getMonth() && dFrom.getFullYear() === dTo.getFullYear();
+  let periode;
+  if (sameDay) periode = 'le ' + fmt(dFrom);
+  else if (sameMonth) periode = 'du ' + dFrom.getDate() + ' au ' + dTo.getDate() + ' ' + months[dFrom.getMonth()] + ' ' + dFrom.getFullYear();
+  else periode = 'du ' + fmt(dFrom) + ' au ' + fmt(dTo);
+  const horaires = sameDay ? 'de ' + cfg.hourStart + ' à ' + cfg.hourEnd
+                           : 'chaque jour de ' + cfg.hourStart + ' à ' + cfg.hourEnd;
+  const alert = (cfg.dateEnd < cfg.dateStart)
+    ? '<div style="font-size:12px;color:var(--red);margin-top:6px">⚠️ Date de fin antérieure à la date de début.</div>' : '';
+  return `<div style="font-size:12px;color:var(--text2);margin-top:10px;padding:8px 10px;background:#EFF6FF;border:1px solid #BFDBFE;border-radius:6px">
+    <strong>Live planifié :</strong> ${periode}, ${horaires}.${alert}
+  </div>`;
+}
+
 // ── Carte Rafraîchissement auto RSS (dans l'onglet Articles liés) ──
 function _renderRssSyncCard(ev){
   const cfg = _getRssSyncCfg(ev);
-  const daysLabels = [['1','L'],['2','M'],['3','M'],['4','J'],['5','V'],['6','S'],['0','D']];
   const liveNow = _isLiveNow(ev, cfg);
   const hasWindow = cfg.days && cfg.days.length;
   const stateLabel = !cfg.enabled ? '⏸️ Désactivé — aucun rafraîchissement auto'
@@ -8056,31 +8087,32 @@ function _renderRssSyncCard(ev){
     </div>
 
     <div style="padding:14px;border:1px solid var(--border);border-radius:10px;background:#FAFBFC;margin-top:10px">
-      <div style="font-size:12px;font-weight:700;color:var(--text);text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px">📅 Plage horaire du live</div>
-      <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Les jours cochés + les heures ci-dessous définissent quand cet événement est « en live ». Laisser vide = pas de live (cadence « hors live » utilisée en permanence).</div>
+      <div style="font-size:12px;font-weight:700;color:var(--text);text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px">📅 Plage du live</div>
+      <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Définis la période précise de ton live (date de début, date de fin) et la tranche horaire quotidienne. Laisser les dates vides = pas de live planifié (cadence « hors live » utilisée en permanence).</div>
 
-      <div class="form-row">
-        <label class="form-label">Jours du live</label>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          ${daysLabels.map(([v,l]) => `
-            <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;background:${cfg.days.includes(parseInt(v))?'#FEE2E2':'#F1F5F9'};border:1px solid ${cfg.days.includes(parseInt(v))?'#FCA5A5':'var(--border)'};border-radius:6px;cursor:pointer;font-size:12px;font-weight:600">
-              <input type="checkbox" class="rss-sync-day" data-day="${v}" ${cfg.days.includes(parseInt(v))?'checked':''} style="width:14px;height:14px">
-              <span>${l}</span>
-            </label>
-          `).join('')}
+      <div class="form-row-inline">
+        <div class="form-row" style="max-width:200px">
+          <label class="form-label">📅 Date de début</label>
+          <input type="date" class="form-input" id="rss-sync-date-start" value="${cfg.dateStart}" style="width:180px">
+        </div>
+        <div class="form-row" style="max-width:200px">
+          <label class="form-label">📅 Date de fin</label>
+          <input type="date" class="form-input" id="rss-sync-date-end" value="${cfg.dateEnd}" style="width:180px">
         </div>
       </div>
 
       <div class="form-row-inline">
         <div class="form-row" style="max-width:160px">
-          <label class="form-label">Heure début</label>
+          <label class="form-label">🕒 Heure début</label>
           <input type="time" class="form-input" id="rss-sync-hour-start" value="${cfg.hourStart}" style="width:140px">
         </div>
         <div class="form-row" style="max-width:160px">
-          <label class="form-label">Heure fin</label>
+          <label class="form-label">🕒 Heure fin</label>
           <input type="time" class="form-input" id="rss-sync-hour-end" value="${cfg.hourEnd}" style="width:140px">
         </div>
       </div>
+
+      ${_rssSyncWindowSummary(cfg)}
     </div>
 
     <div class="form-row-inline" style="margin-top:14px">
@@ -8103,15 +8135,22 @@ function _renderRssSyncCard(ev){
 }
 
 async function saveRssSyncConfig(){
-  const days = Array.from(document.querySelectorAll('.rss-sync-day:checked')).map(el => parseInt(el.dataset.day));
   const cfg = {
     enabled:         !!document.getElementById('rss-sync-enabled').checked,
-    days:            days,  // peut être vide = pas de plage de live
+    dateStart:       document.getElementById('rss-sync-date-start').value || '',
+    dateEnd:         document.getElementById('rss-sync-date-end').value   || '',
     hourStart:       document.getElementById('rss-sync-hour-start').value || '09:00',
     hourEnd:         document.getElementById('rss-sync-hour-end').value   || '18:00',
     intervalLive:    parseInt(document.getElementById('rss-sync-int-live').value) || 20,
     intervalOffline: parseInt(document.getElementById('rss-sync-int-off').value)  || 60
   };
+  // Si une seule des deux dates est renseignée, on aligne l'autre pour cohérence
+  if (cfg.dateStart && !cfg.dateEnd) cfg.dateEnd = cfg.dateStart;
+  if (cfg.dateEnd && !cfg.dateStart) cfg.dateStart = cfg.dateEnd;
+  if (cfg.dateStart && cfg.dateEnd && cfg.dateEnd < cfg.dateStart) {
+    toast('Date de fin antérieure à la date de début', 'error');
+    return;
+  }
   saving(true);
   try {
     await evRef().update({ rssSync: cfg });
