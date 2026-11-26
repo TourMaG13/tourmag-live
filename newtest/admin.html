@@ -8189,8 +8189,22 @@ function _formatHour(ts){
 function _renderLastSyncLine(){
   const box = document.getElementById('rss-last-sync');
   if (!box) return;
+
+  // Bouton d'action toujours présent, quel que soit l'état
+  const btn = `<button class="btn btn-primary btn-xs" onclick="fetchAllRss()" ${rssFetching?'disabled':''} style="white-space:nowrap">
+      ${rssFetching?'⏳ Sync en cours…':'🔄 Lancer une sync maintenant'}
+    </button>`;
+
   if (!_lastSyncData || !_lastSyncData.timestamp) {
-    box.innerHTML = '<span style="color:var(--text3)">⚠️ Aucune sync enregistrée pour cet événement. Lancez-en une pour initialiser l\'indicateur.</span>';
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <span style="font-size:16px">⚠️</span>
+        <div style="flex:1;min-width:200px">
+          <div style="font-weight:600;color:var(--text)">Aucune sync enregistrée pour l'instant</div>
+          <div style="font-size:11px;color:var(--text3);margin-top:2px">Lancez une première sync pour initialiser l'indicateur, ou attendez le prochain passage du script serveur.</div>
+        </div>
+        ${btn}
+      </div>`;
     return;
   }
   const d        = _lastSyncData;
@@ -8208,9 +8222,7 @@ function _renderLastSyncLine(){
         <div style="font-weight:600;color:var(--text)">Dernière synchronisation : ${ago}</div>
         <div style="font-size:11px;color:var(--text3);margin-top:2px">${hour} · via ${srcLabel} · ${nb} nouvel${nb==1?'':'s'} article${nb==1?'':'s'}</div>
       </div>
-      <button class="btn btn-ghost btn-xs" onclick="fetchAllRss()" ${rssFetching?'disabled':''}>
-        ${rssFetching?'⏳':'🔄'} Rafraîchir maintenant
-      </button>
+      ${btn}
     </div>`;
 }
 function _startLastSyncIndicator(){
