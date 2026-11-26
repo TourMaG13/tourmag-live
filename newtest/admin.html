@@ -1938,6 +1938,8 @@ function switchEvent(id){
   renderTab();
   updateTopbarSelect();
   if(_previewOn && typeof refreshPreview==='function') refreshPreview();
+  // (Dés)active l'auto-refresh RSS selon le statut du nouvel event sélectionné
+  if (typeof _ensureLiveAutoRefresh === 'function') _ensureLiveAutoRefresh();
 }
 
 function updateTopbarSelect(){
@@ -2098,6 +2100,8 @@ function initApp(){
     if(currentEventId && subCollectionsEventId!==currentEventId){
       subscribeSubCollections();
     }
+    // Évalue l'auto-refresh RSS à chaque maj du doc event (s'active si on vient de passer en live, se désactive sinon)
+    if (typeof _ensureLiveAutoRefresh === 'function') _ensureLiveAutoRefresh();
     scheduleRender();
   });
   unsubs.push(u1);
@@ -2260,6 +2264,8 @@ function renderTab(){
   if(!main)return;
   main.classList.remove('bpe-fullwidth');
   updateBadges();
+  // L'indicateur « dernière sync » n'est actif que sur l'onglet Articles
+  if (typeof _stopLastSyncIndicator === 'function' && currentTab !== 'articles') _stopLastSyncIndicator();
   switch(currentTab){
     case 'home':renderHome(main);break;
     case 'events':renderEvents(main);break;
@@ -2701,6 +2707,8 @@ function toggleEventModeFields(){
 
 async function updateEvent(id){
   saving(true);
+  // Mémorise le statut avant modification pour détecter le passage upcoming → live
+  const _prevStatus = (eventsData.find(e => e.id === id) || {}).status || '';
   const updateData = {
     internalName:document.getElementById('m-ev-internal').value,
     title:document.getElementById('m-ev-title').value,
@@ -2746,7 +2754,114 @@ async function updateEvent(id){
   };
   await db.collection('events').doc(id).update(updateData);
   closeModal();toast('Enregistré');
+
+  // ── Sync RSS automatique au passage sur "En direct" ──
+  // Si l'événement vient de passer sur 'live' ET c'est l'événement courant
+  // ET il a des flux RSS configurés, on déclenche fetchAllRss() en tâche de fond.
+  // L'admin n'a rien à faire d'autre : les articles arrivent dans la foulée.
+  const _justWentLive = updateData.status === 'live' && _prevStatus !== 'live';
+  if (_justWentLive && id === currentEventId && Array.isArray(rssFeeds) && rssFeeds.length) {
+    setTimeout(async () => {
+      toast('⚡ Sync RSS automatique…');
+      try { await fetchAllRss(); }
+      catch(e){ console.warn('Auto-sync RSS fail', e); }
+    }, 800);
+  }
+  // Démarre/arrête aussi le rafraîchissement périodique en arrière-plan.
+  if (id === currentEventId) _ensureLiveAutoRefresh();
 }
+
+// ── Rafraîchissement auto en arrière-plan quand l'admin reste ouvert ──
+// Deux cadences, pilotées par la plage horaire définie pour cet event :
+//   • On est dans la plage du live    → intervalLive       (20 min par défaut)
+//   • On est hors de toute plage      → intervalOffline    (60 min par défaut)
+// La plage = jours cochés + heure début/fin. Si aucune plage n'est définie
+// ou si on est en dehors, on considère qu'il n'y a pas de live.
+// Un basculement manuel du statut event sur 'live' force aussi le mode live.
+var _liveAutoTimer = null;
+var _liveAutoBusy = false;
+var _liveAutoCurrentDelay = 0;  // mémorise la cadence active pour détecter un changement
+
+// Paramètres par défaut si l'event n'a pas (encore) de section rssSync
+const DEFAULT_RSS_SYNC = {
+  enabled: true,
+  days: [],               // aucun jour par défaut → pas de plage de live
+  hourStart: '09:00',
+  hourEnd:   '18:00',
+  intervalLive:    20,    // minutes
+  intervalOffline: 60     // minutes
+};
+function _getRssSyncCfg(ev){
+  const c = (ev && ev.rssSync) || {};
+  return {
+    enabled:         c.enabled !== false,
+    days:            Array.isArray(c.days) ? c.days.map(Number) : DEFAULT_RSS_SYNC.days,
+    hourStart:       c.hourStart || DEFAULT_RSS_SYNC.hourStart,
+    hourEnd:         c.hourEnd   || DEFAULT_RSS_SYNC.hourEnd,
+    intervalLive:    parseInt(c.intervalLive)    || DEFAULT_RSS_SYNC.intervalLive,
+    intervalOffline: parseInt(c.intervalOffline) || DEFAULT_RSS_SYNC.intervalOffline
+  };
+}
+// Renvoie true si l'instant présent est DANS la plage horaire définie pour le live.
+// Une plage sans jours cochés n'est jamais active.
+function _inLiveWindow(cfg){
+  if (!cfg.days || !cfg.days.length) return false;
+  const now = new Date();
+  const dow = now.getDay(); // 0=dim ... 6=sam
+  if (!cfg.days.includes(dow)) return false;
+  const [hs,ms] = (cfg.hourStart||'00:00').split(':').map(Number);
+  const [he,me] = (cfg.hourEnd||'23:59').split(':').map(Number);
+  const nowMin   = now.getHours()*60 + now.getMinutes();
+  const startMin = (hs||0)*60 + (ms||0);
+  const endMin   = (he||0)*60 + (me||0);
+  if (endMin >= startMin) return nowMin >= startMin && nowMin <= endMin;
+  // Plage traversant minuit (ex: 22:00 → 06:00)
+  return nowMin >= startMin || nowMin <= endMin;
+}
+// Déterminé si l'event est actuellement « en live » du point de vue du rafraîchissement
+function _isLiveNow(ev, cfg){
+  if (!ev) return false;
+  if (ev.status === 'live') return true;        // bascule manuelle = force live
+  return _inLiveWindow(cfg || _getRssSyncCfg(ev));
+}
+// Calcule la cadence (en ms) à appliquer pour l'event courant
+function _computeAutoRefreshDelay(ev){
+  if (!ev || !Array.isArray(ev.rssFeeds) || !ev.rssFeeds.length) return 0;
+  const cfg = _getRssSyncCfg(ev);
+  if (!cfg.enabled) return 0;
+  return (_isLiveNow(ev, cfg) ? cfg.intervalLive : cfg.intervalOffline) * 60000;
+}
+function _ensureLiveAutoRefresh(){
+  const ev = (eventsData||[]).find(e => e.id === currentEventId);
+  const delay = _computeAutoRefreshDelay(ev);
+
+  if (delay > 0 && delay !== _liveAutoCurrentDelay) {
+    // Cadence a changé → on redémarre le timer avec la nouvelle valeur
+    if (_liveAutoTimer) clearInterval(_liveAutoTimer);
+    _liveAutoCurrentDelay = delay;
+    _liveAutoTimer = setInterval(async () => {
+      if (_liveAutoBusy || rssFetching || document.hidden) return;
+      const cur = (eventsData||[]).find(e => e.id === currentEventId);
+      const curDelay = _computeAutoRefreshDelay(cur);
+      if (curDelay === 0) { clearInterval(_liveAutoTimer); _liveAutoTimer = null; _liveAutoCurrentDelay = 0; return; }
+      if (curDelay !== _liveAutoCurrentDelay) { _ensureLiveAutoRefresh(); return; }
+      _liveAutoBusy = true;
+      try { await fetchAllRss(); }
+      catch(e){ console.warn('Auto-refresh RSS fail', e); }
+      finally { _liveAutoBusy = false; }
+    }, delay);
+    console.log('[RSS] Auto-refresh : 1 sync toutes les ' + Math.round(delay/60000) + ' min');
+  } else if (delay === 0 && _liveAutoTimer) {
+    clearInterval(_liveAutoTimer);
+    _liveAutoTimer = null;
+    _liveAutoCurrentDelay = 0;
+    console.log('[RSS] Auto-refresh désactivé');
+  }
+}
+// Re-évalue la cadence à chaque changement de visibilité d'onglet
+document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensureLiveAutoRefresh(); });
+// Et une re-évaluation toutes les minutes pour attraper le franchissement de la plage horaire
+setInterval(() => { if (!document.hidden) _ensureLiveAutoRefresh(); }, 60000);
 
 // ==================== APPARENCE ====================
 const FONT_LIST = [
@@ -7910,9 +8025,183 @@ var rssFeeds=[]; // [{url, label}] stocké dans event doc → rssFeeds[]
 var rssFetchedArticles=[]; // articles récupérés via RSS (non persistés, fetch à la volée)
 var rssFetching=false;
 
+// ── Carte Rafraîchissement auto RSS (dans l'onglet Articles liés) ──
+function _renderRssSyncCard(ev){
+  const cfg = _getRssSyncCfg(ev);
+  const daysLabels = [['1','L'],['2','M'],['3','M'],['4','J'],['5','V'],['6','S'],['0','D']];
+  const liveNow = _isLiveNow(ev, cfg);
+  const hasWindow = cfg.days && cfg.days.length;
+  const stateLabel = !cfg.enabled ? '⏸️ Désactivé — aucun rafraîchissement auto'
+    : liveNow ? `🔴 Live en cours — 1 sync toutes les ${cfg.intervalLive} min`
+    : `🟢 Pas de live — 1 sync toutes les ${cfg.intervalOffline} min`;
+  const stateColor = !cfg.enabled ? '#64748B' : liveNow ? '#DC2626' : '#059669';
+
+  return `<div class="admin-card"><h3><svg class="h3-ic" viewBox="0 0 24 24"><use href="#ti-refresh"/></svg> Rafraîchissement automatique</h3>
+    <div class="page-desc" style="margin-bottom:12px">Pendant que l'admin de cet événement reste ouvert, les articles RSS sont rafraîchis automatiquement en arrière-plan. La plage horaire du live (si définie) décide à quelle cadence. En complément, l'import côté serveur (GitHub Actions) tourne indépendamment.</div>
+
+    <div style="display:flex;align-items:center;gap:12px;padding:10px 12px;background:#F8FAFC;border-radius:8px;margin-bottom:10px">
+      <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${stateColor}"></span>
+      <strong style="font-size:13px;color:${stateColor}">${stateLabel}</strong>
+    </div>
+
+    <div id="rss-last-sync" style="padding:10px 12px;background:#FFF;border:1px solid var(--border);border-radius:8px;margin-bottom:14px;font-size:12px;color:var(--text2)">
+      <span style="color:var(--text3)">Chargement de la dernière sync…</span>
+    </div>
+
+    <div class="form-row" style="display:flex;align-items:center;gap:10px">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+        <input type="checkbox" id="rss-sync-enabled" ${cfg.enabled?'checked':''} style="width:16px;height:16px">
+        <span>Activer le rafraîchissement auto côté admin</span>
+      </label>
+    </div>
+
+    <div style="padding:14px;border:1px solid var(--border);border-radius:10px;background:#FAFBFC;margin-top:10px">
+      <div style="font-size:12px;font-weight:700;color:var(--text);text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px">📅 Plage horaire du live</div>
+      <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Les jours cochés + les heures ci-dessous définissent quand cet événement est « en live ». Laisser vide = pas de live (cadence « hors live » utilisée en permanence).</div>
+
+      <div class="form-row">
+        <label class="form-label">Jours du live</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${daysLabels.map(([v,l]) => `
+            <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;background:${cfg.days.includes(parseInt(v))?'#FEE2E2':'#F1F5F9'};border:1px solid ${cfg.days.includes(parseInt(v))?'#FCA5A5':'var(--border)'};border-radius:6px;cursor:pointer;font-size:12px;font-weight:600">
+              <input type="checkbox" class="rss-sync-day" data-day="${v}" ${cfg.days.includes(parseInt(v))?'checked':''} style="width:14px;height:14px">
+              <span>${l}</span>
+            </label>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="form-row-inline">
+        <div class="form-row" style="max-width:160px">
+          <label class="form-label">Heure début</label>
+          <input type="time" class="form-input" id="rss-sync-hour-start" value="${cfg.hourStart}" style="width:140px">
+        </div>
+        <div class="form-row" style="max-width:160px">
+          <label class="form-label">Heure fin</label>
+          <input type="time" class="form-input" id="rss-sync-hour-end" value="${cfg.hourEnd}" style="width:140px">
+        </div>
+      </div>
+    </div>
+
+    <div class="form-row-inline" style="margin-top:14px">
+      <div class="form-row" style="max-width:260px">
+        <label class="form-label">Cadence pendant le live (min)</label>
+        <input type="number" class="form-input" id="rss-sync-int-live" value="${cfg.intervalLive}" min="1" max="1440" style="width:120px">
+        <div style="font-size:10px;color:var(--text3);margin-top:2px">Appliquée quand l'instant présent tombe dans la plage ci-dessus.</div>
+      </div>
+      <div class="form-row" style="max-width:260px">
+        <label class="form-label">Cadence hors live (min)</label>
+        <input type="number" class="form-input" id="rss-sync-int-off" value="${cfg.intervalOffline}" min="1" max="1440" style="width:120px">
+        <div style="font-size:10px;color:var(--text3);margin-top:2px">Appliquée le reste du temps.</div>
+      </div>
+    </div>
+
+    <div style="margin-top:14px">
+      <button class="btn btn-primary" onclick="saveRssSyncConfig()"><svg class="btn-ic" viewBox="0 0 24 24"><use href="#ti-save"/></svg> Enregistrer</button>
+    </div>
+  </div>`;
+}
+
+async function saveRssSyncConfig(){
+  const days = Array.from(document.querySelectorAll('.rss-sync-day:checked')).map(el => parseInt(el.dataset.day));
+  const cfg = {
+    enabled:         !!document.getElementById('rss-sync-enabled').checked,
+    days:            days,  // peut être vide = pas de plage de live
+    hourStart:       document.getElementById('rss-sync-hour-start').value || '09:00',
+    hourEnd:         document.getElementById('rss-sync-hour-end').value   || '18:00',
+    intervalLive:    parseInt(document.getElementById('rss-sync-int-live').value) || 20,
+    intervalOffline: parseInt(document.getElementById('rss-sync-int-off').value)  || 60
+  };
+  saving(true);
+  try {
+    await evRef().update({ rssSync: cfg });
+    const ev = eventsData.find(e => e.id === currentEventId);
+    if (ev) ev.rssSync = cfg;
+    toast('Configuration enregistrée');
+    _ensureLiveAutoRefresh();
+    renderTab();
+  } catch(e) {
+    toast('Erreur : ' + (e.message||e), 'error');
+  }
+}
+
+// ── Indicateur « dernière sync » ──
+// Abonne un listener Firestore sur events/{id}/_meta/last_sync et rafraîchit
+// le libellé « il y a X min » toutes les 30 s tant que l'onglet Articles est actif.
+var _lastSyncUnsub    = null;      // désabonnement Firestore
+var _lastSyncTicker   = null;      // intervalle de rafraîchissement du texte
+var _lastSyncData     = null;      // dernière donnée connue (timestamp, source, imported)
+var _lastSyncEventId  = '';        // event pour lequel l'abonnement est actif
+
+function _formatAgo(ts){
+  if (!ts) return 'jamais';
+  const d  = (ts.toDate ? ts.toDate() : new Date(ts));
+  const s  = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+  if (s < 60)      return 'il y a ' + s + ' s';
+  if (s < 3600)    return 'il y a ' + Math.round(s/60) + ' min';
+  if (s < 86400)   return 'il y a ' + Math.round(s/3600) + ' h';
+  return 'il y a ' + Math.round(s/86400) + ' j';
+}
+function _formatHour(ts){
+  if (!ts) return '';
+  const d = (ts.toDate ? ts.toDate() : new Date(ts));
+  return d.toLocaleString('fr-FR', { day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit' });
+}
+function _renderLastSyncLine(){
+  const box = document.getElementById('rss-last-sync');
+  if (!box) return;
+  if (!_lastSyncData || !_lastSyncData.timestamp) {
+    box.innerHTML = '<span style="color:var(--text3)">⚠️ Aucune sync enregistrée pour cet événement. Lancez-en une pour initialiser l\'indicateur.</span>';
+    return;
+  }
+  const d        = _lastSyncData;
+  const ago      = _formatAgo(d.timestamp);
+  const hour     = _formatHour(d.timestamp);
+  const srcLabel = d.source === 'browser' ? 'admin (navigateur)'
+                 : d.source === 'github'  ? 'script GitHub Actions'
+                 : (d.source || 'inconnu');
+  const srcIco   = d.source === 'browser' ? '🖥️' : d.source === 'github' ? '⚙️' : '•';
+  const nb       = (d.imported!=null) ? d.imported : '?';
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span style="font-size:16px">${srcIco}</span>
+      <div style="flex:1;min-width:200px">
+        <div style="font-weight:600;color:var(--text)">Dernière synchronisation : ${ago}</div>
+        <div style="font-size:11px;color:var(--text3);margin-top:2px">${hour} · via ${srcLabel} · ${nb} nouvel${nb==1?'':'s'} article${nb==1?'':'s'}</div>
+      </div>
+      <button class="btn btn-ghost btn-xs" onclick="fetchAllRss()" ${rssFetching?'disabled':''}>
+        ${rssFetching?'⏳':'🔄'} Rafraîchir maintenant
+      </button>
+    </div>`;
+}
+function _startLastSyncIndicator(){
+  const id = currentEventId;
+  if (!id) return;
+  // Si on est déjà abonné au bon event, rien à faire
+  if (_lastSyncEventId === id && _lastSyncUnsub) return;
+  _stopLastSyncIndicator();
+  _lastSyncEventId = id;
+  try {
+    _lastSyncUnsub = db.collection('events').doc(id).collection('_meta').doc('last_sync')
+      .onSnapshot(snap => {
+        _lastSyncData = snap.exists ? snap.data() : null;
+        _renderLastSyncLine();
+      }, err => console.warn('[last_sync] snapshot error', err));
+  } catch(e) { console.warn('[last_sync] subscribe fail', e); }
+  // Re-render du libellé « il y a X min » toutes les 30 s
+  _lastSyncTicker = setInterval(_renderLastSyncLine, 30000);
+}
+function _stopLastSyncIndicator(){
+  if (_lastSyncUnsub)  { try { _lastSyncUnsub(); } catch(e){} _lastSyncUnsub = null; }
+  if (_lastSyncTicker) { clearInterval(_lastSyncTicker); _lastSyncTicker = null; }
+  _lastSyncEventId = '';
+}
+
 function renderArticles(el){
   const ev=eventsData.find(e=>e.id===currentEventId);
   rssFeeds=ev?.rssFeeds||[];
+  // Démarre le listener sur events/{id}/_meta/last_sync pour l'indicateur « dernière sync »
+  if (typeof _startLastSyncIndicator === 'function') _startLastSyncIndicator();
   // Chargement à la demande des articles (plus de listener permanent)
   if(!_loadedCols['articles']){
     el.innerHTML='<div class="page-title"><svg class="pt-ic" viewBox="0 0 24 24"><use href="#ti-articles"/></svg>Articles liés</div><div class="admin-card"><div class="empty"><div class="icon">⏳</div><div class="text">Chargement des articles…</div></div></div>';
@@ -7950,6 +8239,8 @@ function renderArticles(el){
     <div id="rss-preview" style="margin-top:12px"></div>
   </div>
 
+  `+_renderRssSyncCard(ev)+`
+
   <!-- BRAND NEWS -->
   <div class="admin-card"><h3><svg class="h3-ic" viewBox="0 0 24 24"><use href="#ti-megaphone"/></svg> Brand News (Publicité)</h3>
     <div class="page-desc" style="margin-bottom:12px">Bloc publicitaire affichant automatiquement le dernier article d'un flux RSS dédié. L'article sera affiché avec sa photo, son titre et un lien vers l'article TourMaG.</div>
@@ -7975,7 +8266,7 @@ function renderArticles(el){
       </div></details>`;})()}
     <div style="margin-top:12px;display:flex;gap:10px;align-items:center">
       <button class="btn btn-primary" onclick="saveBrandNews()"><svg class="btn-ic" viewBox="0 0 24 24"><use href="#ti-save"/></svg> Enregistrer</button>
-      <span style="font-size:11px;color:var(--text3)">Le flux est importé automatiquement par le script RSS toutes les 15 min.</span>
+      <span style="font-size:11px;color:var(--text3)">Le flux est importé automatiquement selon la cadence définie dans « Rafraîchissement automatique » ci-dessus (et côté serveur par GitHub Actions).</span>
     </div>
     ${ev.brandNews?.rssUrl?`<div style="margin-top:12px;padding:10px;background:#F0FDF4;border-radius:8px;font-size:12px;color:#166534"><strong>✅ Flux configuré :</strong> ${ev.brandNews.rssUrl}<br>Période : ${ev.brandNews.startDate||'—'} → ${ev.brandNews.endDate||'—'}</div>`:''}
   </div>
@@ -8018,6 +8309,9 @@ function renderArticles(el){
     window._articlesSorted=_arts; // référence pour le réordonnancement
   }
   h+=`</div>`; el.innerHTML=h;
+  // Re-peint l'indicateur « dernière sync » à partir des données déjà en cache
+  // (sinon le re-render de l'onglet écraserait le contenu injecté par le listener).
+  if (typeof _renderLastSyncLine === 'function') _renderLastSyncLine();
 }
 
 async function addArticle(){
@@ -8386,6 +8680,15 @@ async function fetchAllRss(){
   if(preview) preview.innerHTML=`<div style="font-size:12px;padding:10px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:8px;color:#15803D">✓ ${imported} article${imported>1?'s':''} importé${imported>1?'s':''}, ${skipped} doublon${skipped>1?'s':''} ignoré${skipped>1?'s':''}.</div>`;
   if(btn){btn.disabled=false;btn.textContent='🔄 Importer les articles RSS';}
   if(imported){ toast(imported+' article'+(imported>1?'s':'')+' importé'+(imported>1?'s':'')); await _loadColOnce('articles','articlesData'); }
+
+  // Trace du run pour l'indicateur « dernière sync » dans la carte Rafraîchissement auto
+  try {
+    await evRef().collection('_meta').doc('last_sync').set({
+      timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+      source:    'browser',
+      imported:  imported
+    });
+  } catch(e) { console.warn('[last_sync] write fail', e); }
 }
 
 async function upgradeImagesToHD(){
