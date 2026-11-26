@@ -7,16 +7,28 @@ Pour chaque événement actif (status != 'ended') ayant des flux RSS configurés
 le script parse les flux, dédoublonne par URL, et ajoute les nouveaux articles
 dans la sous-collection `articles` de l'événement.
 
-Variables d'environnement requises :
-  FIREBASE_CREDENTIALS  — JSON du service account Firebase (secret GitHub)
+Mode « burst » — cadence rapide automatique pendant un live :
+  Si au moins un événement est détecté « en cours » (status == 'live', ou
+  aujourd'hui dans la fenêtre d'une phase, ou dans la fenêtre d'une expédition),
+  le script boucle sur lui-même toutes BURST_INTERVAL secondes jusqu'à épuisement
+  de BURST_MAX_SECONDS avant de rendre la main au prochain cron 15 min.
+  Résultat : 1 run GitHub Actions couvre 12 min avec une sync toutes les 3 min
+  quand c'est utile, et exit immédiatement sinon.
+
+Variables d'environnement :
+  FIREBASE_CREDENTIALS   — JSON du service account Firebase (requis)
+  BURST_MAX_SECONDS      — Durée max du mode burst (défaut 720 = 12 min)
+  BURST_INTERVAL         — Intervalle entre runs en burst (défaut 180 = 3 min)
+  BACKFILL_CREATED_AT    — '1' pour backfill unique du champ created_at
 """
 
 import os
 import sys
 import json
+import time
 import hashlib
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 
 import feedparser
 import requests
@@ -121,20 +133,61 @@ def extract_author(entry, feed_label=''):
             author = authors[0]['name']
     return author.strip() or feed_label or 'RSS'
 
+# ── Date de publication (datetime timezone-aware) ────────────────────
+def get_published_datetime(entry):
+    """Retourne un datetime timezone-aware représentant la date de publication
+    de l'article. Utilisé pour `created_at` (trié côté admin/front) et fallback now."""
+    parsed = getattr(entry, 'published_parsed', None) or getattr(entry, 'updated_parsed', None)
+    if parsed:
+        try:
+            return datetime(*parsed[:6], tzinfo=timezone.utc)
+        except Exception:
+            pass
+    return datetime.now(timezone.utc)
+
 # ── Date formatée ────────────────────────────────────────────────────
 def format_date(entry):
     """Parse la date de publication et retourne un format lisible."""
     parsed = getattr(entry, 'published_parsed', None) or getattr(entry, 'updated_parsed', None)
+    months_fr = ['', 'janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin',
+                 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.']
     if parsed:
         try:
             dt = datetime(*parsed[:6], tzinfo=timezone.utc)
-            # Format français
-            months_fr = ['', 'janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin',
-                         'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.']
             return f"{dt.day} {months_fr[dt.month]} {dt.year}"
         except Exception:
             pass
-    return datetime.now(timezone.utc).strftime("%-d mai %Y")
+    # Fallback : date du jour, correctement formatée en français
+    now = datetime.now(timezone.utc)
+    return f"{now.day} {months_fr[now.month]} {now.year}"
+
+# ── Détection "événement en cours" ───────────────────────────────────
+def event_is_live_now(event_data):
+    """Vrai si l'événement est actuellement en cours, selon l'un des critères :
+      1. status == 'live' (basculé à la main dans l'admin)
+      2. aujourd'hui dans la fenêtre d'une phase (phases[].dateStart/dateEnd)
+      3. aujourd'hui dans la fenêtre expedition.dateStart/dateEnd
+    Les dates sont stockées en ISO 'YYYY-MM-DD' côté admin, comparaison lexicographique."""
+    if (event_data.get('status') or '').lower() == 'live':
+        return True
+
+    today_iso = date.today().isoformat()  # 'YYYY-MM-DD' — comparable lexicographiquement
+
+    # Phases
+    for phase in (event_data.get('phases') or []):
+        ds = (phase.get('dateStart') or '').strip()
+        de = (phase.get('dateEnd') or '').strip()
+        if ds and de and ds <= today_iso <= de:
+            return True
+
+    # Expédition
+    exp = event_data.get('expedition') or {}
+    ds = (exp.get('dateStart') or '').strip()
+    de = (exp.get('dateEnd') or '').strip()
+    if ds and de and ds <= today_iso <= de:
+        return True
+
+    return False
 
 # ── Traitement d'un événement ────────────────────────────────────────
 # Emplacement de l'index des liens déjà importés (1 seul document par événement)
@@ -145,7 +198,7 @@ RSS_INDEX_MAX = 8000
 
 def _load_rss_index(event_ref):
     """Lit l'index des liens déjà importés en UNE seule lecture Firestore.
-    Retourne (set_des_liens, liste_ordonnée, doc_ref).
+    Retourne (set_des_liens, liste_ordonnée, doc_ref, rebuilt).
     Rétro-compatible : si l'index n'existe pas encore, il est reconstruit une
     seule fois depuis la collection articles, puis réutilisé aux runs suivants."""
     idx_ref = event_ref.collection(RSS_INDEX_PATH[0]).document(RSS_INDEX_PATH[1])
@@ -262,6 +315,10 @@ def process_event(db, event_ref, event_data):
                 if not image and link:
                     image = fetch_og_image(link)
 
+                # Date de publication parsée (datetime UTC) → Firestore la stocke en Timestamp.
+                # C'est elle qui pilote le tri côté admin/front (champ `created_at`).
+                pub_dt = get_published_datetime(entry)
+
                 article = {
                     'title': title.strip(),
                     'link': link.strip(),
@@ -270,6 +327,7 @@ def process_event(db, event_ref, event_data):
                     'date': format_date(entry),
                     'source': 'rss',
                     'rss_feed': feed_url,
+                    'created_at': pub_dt,          # ← tri chronologique fiable (admin + front)
                     'imported_at': firestore.SERVER_TIMESTAMP
                 }
                 if feed_label == '_brandnews':
@@ -296,15 +354,13 @@ def process_event(db, event_ref, event_data):
 
     return total_imported
 
-# ── Main ─────────────────────────────────────────────────────────────
-def main():
-    log.info("═══ sync_rss.py — Import RSS TourMaG Live ═══")
-    db = init_firebase()
 
-    # Récupérer tous les événements actifs (non terminés)
+# ── Un run complet : parcourt tous les events, retourne (imported, nb_events, any_live) ──
+def run_once(db):
     events = db.collection('events').stream()
     total = 0
     event_count = 0
+    any_live = False
 
     for doc in events:
         data = doc.to_dict()
@@ -318,19 +374,115 @@ def main():
         if not data.get('rssFeeds'):
             continue
 
+        # Marque le mode burst si cet événement est en cours
+        if event_is_live_now(data):
+            any_live = True
+            log.info(f"   🔴 Événement en cours détecté : {data.get('title', doc.id)}")
+
         event_count += 1
         imported = process_event(db, doc.reference, data)
         total += imported
 
-    log.info(f"═══ Terminé — {total} articles importés sur {event_count} événement(s) ═══")
+    return total, event_count, any_live
+
+
+# ── Backfill created_at (one-shot, pour articles RSS existants sans created_at) ──
+def backfill_created_at(db):
+    """Ajoute un `created_at` aux articles RSS importés AVANT ce correctif.
+    On parse d'abord le champ `date` (format FR). Si échec, on retombe sur `imported_at`.
+    S'exécute uniquement si la variable d'env BACKFILL_CREATED_AT=1."""
+    log.info("🔧 Backfill created_at — démarrage")
+    import re
+    months_fr = {'janv': 1, 'févr': 2, 'fevr': 2, 'mars': 3, 'avr': 4, 'mai': 5,
+                 'juin': 6, 'juil': 7, 'août': 8, 'aout': 8, 'sept': 9,
+                 'oct': 10, 'nov': 11, 'déc': 12, 'dec': 12}
+
+    def parse_fr_date(s):
+        if not s:
+            return None
+        m = re.match(r'(\d{1,2})\s+([A-Za-zéûà.]+)\.?\s+(\d{4})', s.strip().lower())
+        if not m:
+            return None
+        key = m.group(2).rstrip('.')
+        mo = months_fr.get(key)
+        if not mo:
+            return None
+        try:
+            return datetime(int(m.group(3)), mo, int(m.group(1)), 12, 0, 0, tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+    total_patched = 0
+    for ev_doc in db.collection('events').stream():
+        patched = 0
+        for art_doc in ev_doc.reference.collection('articles').stream():
+            d = art_doc.to_dict() or {}
+            if d.get('created_at'):
+                continue  # déjà présent
+            dt = parse_fr_date(d.get('date', '')) or d.get('imported_at')
+            if not dt:
+                continue
+            try:
+                art_doc.reference.update({'created_at': dt})
+                patched += 1
+            except Exception as e:
+                log.warning(f"   ⚠ backfill échoué sur {art_doc.id}: {e}")
+        if patched:
+            log.info(f"   ✓ {ev_doc.id} : {patched} article(s) complétés")
+            total_patched += patched
+    log.info(f"🔧 Backfill terminé — {total_patched} article(s) mis à jour")
+
+
+# ── Main ─────────────────────────────────────────────────────────────
+def main():
+    log.info("═══ sync_rss.py — Import RSS TourMaG Live ═══")
+    db = init_firebase()
+
+    # Backfill ponctuel si demandé via secret GitHub Actions
+    if os.environ.get("BACKFILL_CREATED_AT") == "1":
+        backfill_created_at(db)
+
+    # Paramètres du mode burst (surchargables par variables d'env).
+    # Calé pour tenir dans le timeout GitHub Actions de 5 min (avec marge pour
+    # le setup Python + install deps au début du run).
+    BURST_MAX_SECONDS = int(os.environ.get("BURST_MAX_SECONDS", "240"))  # 4 min max
+    BURST_INTERVAL    = int(os.environ.get("BURST_INTERVAL", "60"))     # 1 min entre syncs
+
+    # Premier run
+    log.info("▶ Run initial")
+    total, event_count, any_live = run_once(db)
+    burst_runs = 0
+
+    # Mode burst : au moins un événement en cours → on boucle pendant max 12 min
+    if any_live and BURST_MAX_SECONDS > 0 and BURST_INTERVAL > 0:
+        log.info(f"🔥 Mode burst activé — refresh toutes les {BURST_INTERVAL}s pendant max {BURST_MAX_SECONDS}s")
+        deadline = time.monotonic() + BURST_MAX_SECONDS
+        while time.monotonic() + BURST_INTERVAL < deadline:
+            time.sleep(BURST_INTERVAL)
+            burst_runs += 1
+            log.info(f"🔄 Burst run #{burst_runs}")
+            t, _, still_live = run_once(db)
+            total += t
+            if not still_live:
+                log.info("   Plus aucun événement en cours — fin du burst")
+                break
+        log.info(f"🔥 Burst terminé — {burst_runs} run(s) supplémentaire(s)")
+    elif any_live:
+        log.info("   (burst désactivé par config)")
+    else:
+        log.info("   Aucun événement en cours — exit immédiat (cadence normale 15 min)")
+
+    log.info(f"═══ Terminé — {total} articles importés sur {event_count} événement(s), {burst_runs} burst run(s) ═══")
 
     # Écrire un summary pour GitHub Actions
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_file:
         with open(summary_file, "a") as f:
+            mode = f"🔥 Burst ({burst_runs} runs supplémentaires)" if burst_runs else "Normal (1 run)"
             f.write(f"## 📡 Sync RSS\n")
+            f.write(f"- Mode : **{mode}**\n")
             f.write(f"- **{event_count}** événement(s) traité(s)\n")
-            f.write(f"- **{total}** article(s) importé(s)\n")
+            f.write(f"- **{total}** article(s) importé(s) au total\n")
             f.write(f"- Exécuté le {datetime.now(timezone.utc).strftime('%d/%m/%Y à %H:%M UTC')}\n")
 
 if __name__ == '__main__':
