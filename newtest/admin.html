@@ -2790,18 +2790,20 @@ const DEFAULT_RSS_SYNC = {
   hourStart: '09:00',
   hourEnd:   '18:00',
   intervalLive:    20,    // minutes
-  intervalOffline: 60     // minutes
+  intervalOffline: 60,    // minutes
+  alsoTriggerGithub: false // si true + PAT configuré : l'admin déclenche aussi le workflow GitHub à chaque cycle
 };
 function _getRssSyncCfg(ev){
   const c = (ev && ev.rssSync) || {};
   return {
-    enabled:         c.enabled !== false,
-    dateStart:       c.dateStart || DEFAULT_RSS_SYNC.dateStart,
-    dateEnd:         c.dateEnd   || DEFAULT_RSS_SYNC.dateEnd,
-    hourStart:       c.hourStart || DEFAULT_RSS_SYNC.hourStart,
-    hourEnd:         c.hourEnd   || DEFAULT_RSS_SYNC.hourEnd,
-    intervalLive:    parseInt(c.intervalLive)    || DEFAULT_RSS_SYNC.intervalLive,
-    intervalOffline: parseInt(c.intervalOffline) || DEFAULT_RSS_SYNC.intervalOffline
+    enabled:           c.enabled !== false,
+    dateStart:         c.dateStart || DEFAULT_RSS_SYNC.dateStart,
+    dateEnd:           c.dateEnd   || DEFAULT_RSS_SYNC.dateEnd,
+    hourStart:         c.hourStart || DEFAULT_RSS_SYNC.hourStart,
+    hourEnd:           c.hourEnd   || DEFAULT_RSS_SYNC.hourEnd,
+    intervalLive:      parseInt(c.intervalLive)    || DEFAULT_RSS_SYNC.intervalLive,
+    intervalOffline:   parseInt(c.intervalOffline) || DEFAULT_RSS_SYNC.intervalOffline,
+    alsoTriggerGithub: !!c.alsoTriggerGithub
   };
 }
 // Renvoie true si l'instant présent est DANS la plage date+horaire du live.
@@ -2854,6 +2856,13 @@ function _ensureLiveAutoRefresh(){
       try { await fetchAllRss(); }
       catch(e){ console.warn('Auto-refresh RSS fail', e); }
       finally { _liveAutoBusy = false; }
+      // Déclenche AUSSI le workflow GitHub Actions si l'option est cochée ET le PAT est configuré
+      try {
+        const curCfg = _getRssSyncCfg(cur);
+        if (curCfg.alsoTriggerGithub && _ghCfgRead().pat) {
+          await _triggerGithubSyncSilent();
+        }
+      } catch(e){ console.warn('Auto-trigger GitHub fail', e); }
     }, delay);
     console.log('[RSS] Auto-refresh : 1 sync toutes les ' + Math.round(delay/60000) + ' min');
   } else if (delay === 0 && _liveAutoTimer) {
@@ -8079,10 +8088,14 @@ function _renderRssSyncCard(ev){
       <span style="color:var(--text3)">Chargement de la dernière sync…</span>
     </div>
 
-    <div class="form-row" style="display:flex;align-items:center;gap:10px">
+    <div class="form-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
         <input type="checkbox" id="rss-sync-enabled" ${cfg.enabled?'checked':''} style="width:16px;height:16px">
         <span>Activer le rafraîchissement auto côté admin</span>
+      </label>
+      <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px;padding:8px 12px;background:#FEF3C7;border:1px solid #FDE68A;border-radius:6px;width:100%;box-sizing:border-box">
+        <input type="checkbox" id="rss-sync-trigger-gh" ${cfg.alsoTriggerGithub?'checked':''} style="width:16px;height:16px;margin-top:2px">
+        <span><strong>🚀 Déclencher aussi le script GitHub automatiquement</strong><div style="font-size:11px;color:var(--text3);margin-top:3px;font-weight:400">À chaque cycle de rafraîchissement, l'admin déclenche en silence le workflow GitHub Actions. Utile si ton cron GitHub n'est pas fiable. Nécessite une config GitHub (bouton ⚙ dans l'indicateur « Dernière sync » plus bas).</div></span>
       </label>
     </div>
 
@@ -8136,13 +8149,14 @@ function _renderRssSyncCard(ev){
 
 async function saveRssSyncConfig(){
   const cfg = {
-    enabled:         !!document.getElementById('rss-sync-enabled').checked,
-    dateStart:       document.getElementById('rss-sync-date-start').value || '',
-    dateEnd:         document.getElementById('rss-sync-date-end').value   || '',
-    hourStart:       document.getElementById('rss-sync-hour-start').value || '09:00',
-    hourEnd:         document.getElementById('rss-sync-hour-end').value   || '18:00',
-    intervalLive:    parseInt(document.getElementById('rss-sync-int-live').value) || 20,
-    intervalOffline: parseInt(document.getElementById('rss-sync-int-off').value)  || 60
+    enabled:           !!document.getElementById('rss-sync-enabled').checked,
+    dateStart:         document.getElementById('rss-sync-date-start').value || '',
+    dateEnd:           document.getElementById('rss-sync-date-end').value   || '',
+    hourStart:         document.getElementById('rss-sync-hour-start').value || '09:00',
+    hourEnd:           document.getElementById('rss-sync-hour-end').value   || '18:00',
+    intervalLive:      parseInt(document.getElementById('rss-sync-int-live').value) || 20,
+    intervalOffline:   parseInt(document.getElementById('rss-sync-int-off').value)  || 60,
+    alsoTriggerGithub: !!document.getElementById('rss-sync-trigger-gh').checked
   };
   // Si une seule des deux dates est renseignée, on aligne l'autre pour cohérence
   if (cfg.dateStart && !cfg.dateEnd) cfg.dateEnd = cfg.dateStart;
@@ -8190,10 +8204,18 @@ function _renderLastSyncLine(){
   const box = document.getElementById('rss-last-sync');
   if (!box) return;
 
-  // Bouton d'action toujours présent, quel que soit l'état
-  const btn = `<button class="btn btn-primary btn-xs" onclick="fetchAllRss()" ${rssFetching?'disabled':''} style="white-space:nowrap">
-      ${rssFetching?'⏳ Sync en cours…':'🔄 Lancer une sync maintenant'}
-    </button>`;
+  // Deux boutons d'action + engrenage de config, toujours présents
+  const ghConfigured = !!(_ghCfgRead().pat);
+  const actions = `
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+      <button class="btn btn-ghost btn-xs" onclick="fetchAllRss()" ${rssFetching?'disabled':''} style="white-space:nowrap" title="Sync depuis ce navigateur (robinet 2)">
+        ${rssFetching?'⏳':'🖥️'} Sync navigateur
+      </button>
+      <button class="btn btn-primary btn-xs" onclick="triggerGithubSync()" id="gh-trigger-btn" style="white-space:nowrap" title="${ghConfigured?'Déclenche le workflow sync_rss.yml sur GitHub Actions (robinet 1)':'GitHub à configurer'}">
+        ⚡ Lancer sur GitHub
+      </button>
+      <button class="btn btn-ghost btn-xs" onclick="configGithubSync()" title="Configurer les identifiants GitHub" style="padding:4px 8px">⚙</button>
+    </div>`;
 
   if (!_lastSyncData || !_lastSyncData.timestamp) {
     box.innerHTML = `
@@ -8203,7 +8225,7 @@ function _renderLastSyncLine(){
           <div style="font-weight:600;color:var(--text)">Aucune sync enregistrée pour l'instant</div>
           <div style="font-size:11px;color:var(--text3);margin-top:2px">Lancez une première sync pour initialiser l'indicateur, ou attendez le prochain passage du script serveur.</div>
         </div>
-        ${btn}
+        ${actions}
       </div>`;
     return;
   }
@@ -8222,8 +8244,103 @@ function _renderLastSyncLine(){
         <div style="font-weight:600;color:var(--text)">Dernière synchronisation : ${ago}</div>
         <div style="font-size:11px;color:var(--text3);margin-top:2px">${hour} · via ${srcLabel} · ${nb} nouvel${nb==1?'':'s'} article${nb==1?'':'s'}</div>
       </div>
-      ${btn}
+      ${actions}
     </div>`;
+}
+
+// ─── Déclencheur du workflow GitHub Actions depuis l'admin ───
+// Owner/repo/workflow/PAT stockés en localStorage (scope PAT minimum : "workflow").
+function _ghCfgRead(){
+  try{ return JSON.parse(localStorage.getItem('tourmag_gh_sync_cfg')||'{}'); }catch(e){ return {}; }
+}
+function _ghCfgSave(c){ try{ localStorage.setItem('tourmag_gh_sync_cfg', JSON.stringify(c)); }catch(e){} }
+
+function configGithubSync(){
+  const c = _ghCfgRead();
+  openModal(`<h3>⚡ Configurer la sync GitHub Actions</h3>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:12px;line-height:1.5">Ces identifiants sont stockés localement dans ce navigateur (localStorage). Le token GitHub doit avoir le scope <code style="background:#F1F5F9;padding:1px 5px;border-radius:3px">workflow</code> (classic) ou <code style="background:#F1F5F9;padding:1px 5px;border-radius:3px">Actions: Read &amp; write</code> (fine-grained).</div>
+    <div class="form-row"><label class="form-label">Propriétaire GitHub (user ou org)</label><input class="form-input" id="gh-owner" value="${c.owner||''}" placeholder="ex: tourmag"></div>
+    <div class="form-row"><label class="form-label">Nom du repo</label><input class="form-input" id="gh-repo" value="${c.repo||''}" placeholder="ex: tourmag-live"></div>
+    <div class="form-row"><label class="form-label">Fichier workflow</label><input class="form-input" id="gh-wf" value="${c.workflow||'sync_rss.yml'}" placeholder="sync_rss.yml"></div>
+    <div class="form-row"><label class="form-label">Branche</label><input class="form-input" id="gh-ref" value="${c.ref||'main'}" placeholder="main"></div>
+    <div class="form-row"><label class="form-label">Personal Access Token (PAT)</label><input class="form-input" id="gh-pat" type="password" value="${c.pat||''}" placeholder="ghp_… ou github_pat_…" autocomplete="off"></div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" onclick="closeModal()">Annuler</button>
+      ${c.pat?'<button class="btn btn-danger" onclick="if(confirm(\'Effacer la configuration GitHub ?\')){localStorage.removeItem(\'tourmag_gh_sync_cfg\');closeModal();toast(\'Config supprimée\');renderTab();}">Effacer</button>':''}
+      <button class="btn btn-primary" onclick="_ghCfgSaveFromModal()">Enregistrer</button>
+    </div>`);
+}
+function _ghCfgSaveFromModal(){
+  const c = {
+    owner:    document.getElementById('gh-owner').value.trim(),
+    repo:     document.getElementById('gh-repo').value.trim(),
+    workflow: document.getElementById('gh-wf').value.trim() || 'sync_rss.yml',
+    ref:      document.getElementById('gh-ref').value.trim() || 'main',
+    pat:      document.getElementById('gh-pat').value.trim()
+  };
+  if (!c.owner || !c.repo || !c.pat) { toast('Owner, repo et PAT sont requis', 'error'); return; }
+  _ghCfgSave(c);
+  closeModal();
+  toast('Configuration GitHub enregistrée');
+  renderTab();
+}
+// Version silencieuse appelée par l'auto-refresh (pas de toast, pas d'UI qui bouge)
+async function _triggerGithubSyncSilent(){
+  const c = _ghCfgRead();
+  if (!c.owner || !c.repo || !c.pat) return false;
+  try {
+    const url = `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/actions/workflows/${encodeURIComponent(c.workflow||'sync_rss.yml')}/dispatches`;
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Accept':                'application/vnd.github+json',
+        'Authorization':         'Bearer ' + c.pat,
+        'X-GitHub-Api-Version':  '2022-11-28',
+        'Content-Type':          'application/json'
+      },
+      body: JSON.stringify({ ref: c.ref || 'main' })
+    });
+    return r.status === 204;
+  } catch(e){ console.warn('[GitHub auto-trigger] fail', e); return false; }
+}
+
+async function triggerGithubSync(){
+  const c = _ghCfgRead();
+  if (!c.owner || !c.repo || !c.pat) {
+    toast('Configurez d\'abord GitHub (bouton ⚙)', 'error');
+    configGithubSync();
+    return;
+  }
+  const btn = document.getElementById('gh-trigger-btn');
+  if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Déclenchement…'; }
+  try {
+    const url = `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/actions/workflows/${encodeURIComponent(c.workflow)}/dispatches`;
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Accept':                'application/vnd.github+json',
+        'Authorization':         'Bearer ' + c.pat,
+        'X-GitHub-Api-Version':  '2022-11-28',
+        'Content-Type':          'application/json'
+      },
+      body: JSON.stringify({ ref: c.ref || 'main' })
+    });
+    if (r.status === 204) {
+      toast('✓ Script GitHub déclenché — les articles arrivent dans ~1-2 min');
+      // L'indicateur se mettra à jour tout seul via le listener Firestore quand le script aura écrit son timestamp
+    } else {
+      let msg = 'Erreur ' + r.status;
+      try { const j = await r.json(); if (j.message) msg += ' : ' + j.message; } catch(e){}
+      if (r.status === 401) msg += ' — token invalide ou expiré';
+      if (r.status === 404) msg += ' — vérifier owner/repo/workflow + présence de workflow_dispatch dans le YAML';
+      if (r.status === 422) msg += ' — branche inexistante ?';
+      toast(msg, 'error');
+    }
+  } catch(e) {
+    toast('Erreur réseau : ' + (e.message||e), 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = '⚡ Lancer sur GitHub'; }
+  }
 }
 function _startLastSyncIndicator(){
   const id = currentEventId;
@@ -8448,19 +8565,23 @@ async function _articleMove(idx, dir){
   }catch(e){ toast('Erreur : '+(e.message||e),'error'); }
 }
 // Persiste un nouvel ordre complet (0,1,2,…) à partir d'une liste réordonnée
-// Convertit toute date d'article en timestamp (ms) : created_at/imported_at Firestore,
-// date ISO, ou ancienne date texte française ("5 nov. 2026").
+// Convertit toute date d'article en timestamp (ms).
+// PRIORITÉ : created_at (Firestore Timestamp) > date texte FR > imported_at.
+// Raison : imported_at ne reflète que l'heure d'import. Sur des articles anciens
+// qu'on vient de ré-importer, imported_at vaut "aujourd'hui" pour tous → ne tri pas.
+// La date texte FR ("5 nov. 2026") est la date de publication réelle, bien plus fiable.
 function _artTimestamp(a){
-  var v=a.created_at||a.imported_at||a.date;
-  if(!v) return 0;
-  if(v.toDate){ try{ return v.toDate().getTime(); }catch(e){} }
-  if(v.seconds) return v.seconds*1000;
-  var d=new Date(v); if(!isNaN(d)) return d.getTime();
-  // Ancienne date texte FR : "5 nov. 2026"
-  var mois={'janv':0,'févr':1,'fevr':1,'mars':2,'avr':3,'mai':4,'juin':5,'juil':6,'août':7,'aout':7,'sept':8,'oct':9,'nov':10,'déc':11,'dec':11};
-  var m=String(v).toLowerCase().match(/(\d{1,2})\s+([a-zéûà.]+)\.?\s+(\d{4})/);
-  if(m){ var mo=mois[m[2].replace(/\.$/,'')]; if(mo!=null){ return new Date(parseInt(m[3]),mo,parseInt(m[1]),12).getTime(); } }
-  return 0;
+  function _toMs(v){
+    if(!v) return 0;
+    if(v.toDate){ try{ return v.toDate().getTime(); }catch(e){} }
+    if(v.seconds) return v.seconds*1000;
+    var d=new Date(v); if(!isNaN(d)) return d.getTime();
+    var mois={'janv':0,'févr':1,'fevr':1,'mars':2,'avr':3,'mai':4,'juin':5,'juil':6,'août':7,'aout':7,'sept':8,'oct':9,'nov':10,'déc':11,'dec':11};
+    var m=String(v).toLowerCase().match(/(\d{1,2})\s+([a-zéûà.]+)\.?\s+(\d{4})/);
+    if(m){ var mo=mois[m[2].replace(/\.$/,'')]; if(mo!=null) return new Date(parseInt(m[3]),mo,parseInt(m[1]),12).getTime(); }
+    return 0;
+  }
+  return _toMs(a.created_at) || _toMs(a.date) || _toMs(a.imported_at);
 }
 // Bouton : trie TOUS les articles par date (récent → ancien) et fige cet ordre.
 async function _articleSortByDate(){
@@ -8712,11 +8833,13 @@ async function fetchAllRss(){
         // 7. Dernier recours : fetch og:image
         if(!image && link){try{ image = await fetchOgImage(link); }catch(e){}}
 
-        // Sauvegarder avec created_at timestamp pour le tri chronologique
-        const articleData={title,link,author,image,date:dateStr||new Date().toLocaleDateString('fr-FR',{day:'numeric',month:'short',year:'numeric'}),source:'rss',rss_feed:feed.url};
+        // Sauvegarder avec created_at timestamp pour le tri chronologique.
+        // IMPORTANT : on n'écrit created_at QUE si la vraie date de publication est parsable.
+        // Sinon on laisse le champ absent, le tri fallbackera sur la date texte FR.
+        // Écrire serverTimestamp (= maintenant) corromprait le tri pour les articles anciens.
+        const articleData={title,link,author,image,date:dateStr||new Date().toLocaleDateString('fr-FR',{day:'numeric',month:'short',year:'numeric'}),source:'rss',rss_feed:feed.url,imported_at:firebase.firestore.FieldValue.serverTimestamp()};
         if(feed.label==='_brandnews') articleData.brandnews_feed=feed.url;
         if(dateObj&&!isNaN(dateObj)) articleData.created_at=firebase.firestore.Timestamp.fromDate(dateObj);
-        else articleData.created_at=firebase.firestore.FieldValue.serverTimestamp();
 
         await subCol('articles').add(articleData);
         existingLinks.add(link);
