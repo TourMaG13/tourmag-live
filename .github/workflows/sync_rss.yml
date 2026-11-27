@@ -38,4 +38,7 @@ jobs:
       - name: 📡 Run RSS sync
         env:
           FIREBASE_CREDENTIALS: ${{ secrets.FIREBASE_CREDENTIALS }}
+          # Ajustement auto de la cadence cron-job.org selon la plage du live (optionnel)
+          CRONJOB_API_KEY: ${{ secrets.CRONJOB_API_KEY }}
+          CRONJOB_JOB_ID:  ${{ secrets.CRONJOB_JOB_ID }}
         run: python sync_rss.py
