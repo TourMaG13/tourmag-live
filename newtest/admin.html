@@ -8084,8 +8084,12 @@ function _renderRssSyncCard(ev){
       <strong style="font-size:13px;color:${stateColor}">${stateLabel}</strong>
     </div>
 
-    <div id="rss-last-sync" style="padding:10px 12px;background:#FFF;border:1px solid var(--border);border-radius:8px;margin-bottom:14px;font-size:12px;color:var(--text2)">
+    <div id="rss-last-sync" style="padding:10px 12px;background:#FFF;border:1px solid var(--border);border-radius:8px;margin-bottom:10px;font-size:12px;color:var(--text2)">
       <span style="color:var(--text3)">Chargement de la dernière sync…</span>
+    </div>
+
+    <div id="rss-cron-external" style="padding:10px 12px;background:#FFF;border:1px solid var(--border);border-radius:8px;margin-bottom:14px;font-size:12px;color:var(--text2)">
+      <span style="color:var(--text3)">Chargement du cron externe…</span>
     </div>
 
     <div class="form-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
@@ -8255,18 +8259,126 @@ function _ghCfgRead(){
 }
 function _ghCfgSave(c){ try{ localStorage.setItem('tourmag_gh_sync_cfg', JSON.stringify(c)); }catch(e){} }
 
+// ─── Pilotage de cron-job.org depuis l'admin ───
+// API key + Job ID stockés en localStorage. Doc API : https://docs.cron-job.org/rest-api.html
+function _cjCfgRead(){
+  try{ return JSON.parse(localStorage.getItem('tourmag_cj_cfg')||'{}'); }catch(e){ return {}; }
+}
+function _cjCfgSave(c){ try{ localStorage.setItem('tourmag_cj_cfg', JSON.stringify(c)); }catch(e){} }
+
+async function _cjApi(path, opts){
+  const c = _cjCfgRead();
+  if (!c.apiKey) throw new Error('API key cron-job.org non configurée');
+  const r = await fetch('https://api.cron-job.org' + path, Object.assign({
+    headers: Object.assign({
+      'Authorization':  'Bearer ' + c.apiKey,
+      'Content-Type':   'application/json'
+    }, (opts && opts.headers) || {})
+  }, opts || {}));
+  const text = await r.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch(e){}
+  if (!r.ok) {
+    const msg = (json && (json.message || json.description)) || ('HTTP '+r.status);
+    throw new Error('cron-job.org : ' + msg);
+  }
+  return json;
+}
+async function cjGetJob(){
+  const c = _cjCfgRead();
+  if (!c.jobId) throw new Error('Job ID manquant');
+  return _cjApi('/jobs/' + encodeURIComponent(c.jobId));
+}
+async function cjSetEnabled(enabled){
+  const c = _cjCfgRead();
+  if (!c.jobId) throw new Error('Job ID manquant');
+  return _cjApi('/jobs/' + encodeURIComponent(c.jobId), {
+    method: 'PATCH',
+    body: JSON.stringify({ job: { enabled: !!enabled } })
+  });
+}
+// Change la cadence : "toutes les N minutes" (N = 5, 10, 15, 20, 30, 60, …).
+async function cjSetEveryMinutes(n){
+  const c = _cjCfgRead();
+  if (!c.jobId) throw new Error('Job ID manquant');
+  // Format cron-job.org : minutes = [0, N, 2N, …] ; hours/mdays/months/wdays = [-1] (tous).
+  // Pour 60 min pile : minutes = [0], hours = [-1] → une fois par heure à :00.
+  let mins = [];
+  if (n >= 60) {
+    mins = [0];
+  } else {
+    for (let m = 0; m < 60; m += n) mins.push(m);
+  }
+  return _cjApi('/jobs/' + encodeURIComponent(c.jobId), {
+    method: 'PATCH',
+    body: JSON.stringify({
+      job: {
+        schedule: {
+          timezone: 'Europe/Paris',
+          hours:    [-1],
+          mdays:    [-1],
+          minutes:  mins,
+          months:   [-1],
+          wdays:    [-1]
+        }
+      }
+    })
+  });
+}
+// Récupère la dernière exécution (history), pour afficher l'état.
+async function cjGetLastHistoryItem(){
+  const c = _cjCfgRead();
+  if (!c.jobId) return null;
+  try {
+    const data = await _cjApi('/jobs/' + encodeURIComponent(c.jobId) + '/history');
+    const items = (data && data.history) || [];
+    return items.length ? items[0] : null;
+  } catch(e){ return null; }
+}
+// Déduit la cadence (en minutes) à partir de la schedule du job cron-job.org.
+function _cjInferMinutes(job){
+  try {
+    const s = job && job.schedule;
+    if (!s) return null;
+    const mins = Array.isArray(s.minutes) ? s.minutes.filter(m => m >= 0) : [];
+    if (!mins.length) return null;
+    if (mins.length === 1) {
+      // 1 seule minute déclarée : si hours == [-1], c'est "toutes les 60 min"
+      return Array.isArray(s.hours) && s.hours.length === 1 && s.hours[0] === -1 ? 60 : null;
+    }
+    // Plusieurs minutes : écart le plus courant
+    const sorted = mins.slice().sort((a,b)=>a-b);
+    const diff = sorted[1] - sorted[0];
+    return diff > 0 ? diff : null;
+  } catch(e){ return null; }
+}
+
 function configGithubSync(){
-  const c = _ghCfgRead();
-  openModal(`<h3>⚡ Configurer la sync GitHub Actions</h3>
-    <div style="font-size:12px;color:var(--text2);margin-bottom:12px;line-height:1.5">Ces identifiants sont stockés localement dans ce navigateur (localStorage). Le token GitHub doit avoir le scope <code style="background:#F1F5F9;padding:1px 5px;border-radius:3px">workflow</code> (classic) ou <code style="background:#F1F5F9;padding:1px 5px;border-radius:3px">Actions: Read &amp; write</code> (fine-grained).</div>
-    <div class="form-row"><label class="form-label">Propriétaire GitHub (user ou org)</label><input class="form-input" id="gh-owner" value="${c.owner||''}" placeholder="ex: tourmag"></div>
-    <div class="form-row"><label class="form-label">Nom du repo</label><input class="form-input" id="gh-repo" value="${c.repo||''}" placeholder="ex: tourmag-live"></div>
-    <div class="form-row"><label class="form-label">Fichier workflow</label><input class="form-input" id="gh-wf" value="${c.workflow||'sync_rss.yml'}" placeholder="sync_rss.yml"></div>
-    <div class="form-row"><label class="form-label">Branche</label><input class="form-input" id="gh-ref" value="${c.ref||'main'}" placeholder="main"></div>
-    <div class="form-row"><label class="form-label">Personal Access Token (PAT)</label><input class="form-input" id="gh-pat" type="password" value="${c.pat||''}" placeholder="ghp_… ou github_pat_…" autocomplete="off"></div>
+  const c  = _ghCfgRead();
+  const cj = _cjCfgRead();
+  openModal(`<h3>⚙ Configurer les connexions externes</h3>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:12px;line-height:1.5">Ces identifiants sont stockés localement dans ce navigateur (localStorage).</div>
+
+    <div style="padding:14px;border:1px solid var(--border);border-radius:10px;background:#FAFBFC;margin-bottom:14px">
+      <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:10px">🔧 GitHub Actions</div>
+      <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Le token doit avoir le scope <code style="background:#F1F5F9;padding:1px 5px;border-radius:3px">workflow</code> (classic) ou <code style="background:#F1F5F9;padding:1px 5px;border-radius:3px">Actions: Read &amp; write</code> (fine-grained).</div>
+      <div class="form-row"><label class="form-label">Propriétaire GitHub (user ou org)</label><input class="form-input" id="gh-owner" value="${c.owner||''}" placeholder="ex: tourmag"></div>
+      <div class="form-row"><label class="form-label">Nom du repo</label><input class="form-input" id="gh-repo" value="${c.repo||''}" placeholder="ex: tourmag-live"></div>
+      <div class="form-row"><label class="form-label">Fichier workflow</label><input class="form-input" id="gh-wf" value="${c.workflow||'sync_rss.yml'}" placeholder="sync_rss.yml"></div>
+      <div class="form-row"><label class="form-label">Branche</label><input class="form-input" id="gh-ref" value="${c.ref||'main'}" placeholder="main"></div>
+      <div class="form-row"><label class="form-label">Personal Access Token (PAT)</label><input class="form-input" id="gh-pat" type="password" value="${c.pat||''}" placeholder="ghp_… ou github_pat_…" autocomplete="off"></div>
+    </div>
+
+    <div style="padding:14px;border:1px solid var(--border);border-radius:10px;background:#FAFBFC">
+      <div style="font-size:13px;font-weight:700;color:var(--text);margin-bottom:10px">⏰ cron-job.org (déclencheur externe 24/7)</div>
+      <div style="font-size:11px;color:var(--text3);margin-bottom:10px">Crée d'abord ta clé API sur <a href="https://console.cron-job.org/settings" target="_blank" style="color:var(--acc)">console.cron-job.org/settings</a>. L'ID du job apparaît dans l'URL quand tu ouvres ton job (ex : /jobs/<b>1234567</b>). Laisser vide = pas de pilotage depuis l'admin.</div>
+      <div class="form-row"><label class="form-label">Clé API cron-job.org</label><input class="form-input" id="cj-api" type="password" value="${cj.apiKey||''}" placeholder="clé API fournie par cron-job.org" autocomplete="off"></div>
+      <div class="form-row"><label class="form-label">ID du job</label><input class="form-input" id="cj-job" value="${cj.jobId||''}" placeholder="ex: 1234567"></div>
+    </div>
+
     <div class="modal-footer">
       <button class="btn btn-ghost" onclick="closeModal()">Annuler</button>
-      ${c.pat?'<button class="btn btn-danger" onclick="if(confirm(\'Effacer la configuration GitHub ?\')){localStorage.removeItem(\'tourmag_gh_sync_cfg\');closeModal();toast(\'Config supprimée\');renderTab();}">Effacer</button>':''}
+      ${(c.pat||cj.apiKey)?'<button class="btn btn-danger" onclick="if(confirm(\'Effacer toute la config (GitHub + cron-job.org) ?\')){localStorage.removeItem(\'tourmag_gh_sync_cfg\');localStorage.removeItem(\'tourmag_cj_cfg\');closeModal();toast(\'Config supprimée\');renderTab();}">Effacer</button>':''}
       <button class="btn btn-primary" onclick="_ghCfgSaveFromModal()">Enregistrer</button>
     </div>`);
 }
@@ -8278,10 +8390,15 @@ function _ghCfgSaveFromModal(){
     ref:      document.getElementById('gh-ref').value.trim() || 'main',
     pat:      document.getElementById('gh-pat').value.trim()
   };
-  if (!c.owner || !c.repo || !c.pat) { toast('Owner, repo et PAT sont requis', 'error'); return; }
+  const cj = {
+    apiKey: document.getElementById('cj-api').value.trim(),
+    jobId:  document.getElementById('cj-job').value.trim()
+  };
+  if (!c.owner || !c.repo || !c.pat) { toast('GitHub : owner, repo et PAT sont requis', 'error'); return; }
   _ghCfgSave(c);
+  _cjCfgSave(cj);
   closeModal();
-  toast('Configuration GitHub enregistrée');
+  toast('Configuration enregistrée');
   renderTab();
 }
 // Version silencieuse appelée par l'auto-refresh (pas de toast, pas d'UI qui bouge)
@@ -8363,6 +8480,102 @@ function _stopLastSyncIndicator(){
   if (_lastSyncUnsub)  { try { _lastSyncUnsub(); } catch(e){} _lastSyncUnsub = null; }
   if (_lastSyncTicker) { clearInterval(_lastSyncTicker); _lastSyncTicker = null; }
   _lastSyncEventId = '';
+}
+
+// ── Encart « État du cron externe (cron-job.org) » ──
+var _cjCache = null;
+var _cjPolling = false;
+async function _renderCronExternalLine(){
+  const box = document.getElementById('rss-cron-external');
+  if (!box) return;
+  const cj = _cjCfgRead();
+  if (!cj.apiKey || !cj.jobId) {
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span style="font-size:16px">⏰</span>
+        <div style="flex:1;min-width:200px">
+          <div style="font-weight:600;color:var(--text)">cron-job.org non configuré</div>
+          <div style="font-size:11px;color:var(--text3);margin-top:2px">Renseignez votre clé API et l'ID du job dans l'engrenage ⚙ pour piloter le cron externe depuis l'admin.</div>
+        </div>
+        <button class="btn btn-ghost btn-xs" onclick="configGithubSync()">⚙ Configurer</button>
+      </div>`;
+    return;
+  }
+  // Affiche depuis le cache pendant le refresh
+  if (_cjCache) _renderCjCard(box, _cjCache.job, _cjCache.last);
+  if (_cjPolling) return;
+  _cjPolling = true;
+  try {
+    const job     = await cjGetJob();
+    const last    = await cjGetLastHistoryItem();
+    _cjCache = { job: (job && job.jobDetails) || job, last };
+    _renderCjCard(box, _cjCache.job, _cjCache.last);
+  } catch(e) {
+    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span style="font-size:16px">⚠️</span>
+      <div style="flex:1"><div style="font-weight:600;color:var(--red)">Erreur cron-job.org</div><div style="font-size:11px;color:var(--text3)">${(e.message||e).toString()}</div></div>
+      <button class="btn btn-ghost btn-xs" onclick="configGithubSync()">⚙ Vérifier config</button>
+    </div>`;
+  } finally {
+    _cjPolling = false;
+  }
+}
+function _renderCjCard(box, job, lastRun){
+  if (!job) { box.innerHTML = '<span style="color:var(--text3)">Job introuvable</span>'; return; }
+  const enabled = !!job.enabled;
+  const everyMin = _cjInferMinutes(job);
+  const stateColor = enabled ? '#059669' : '#64748B';
+  const stateLabel = enabled ? '🟢 Actif' : '⏸️ En pause';
+  const cadenceLabel = everyMin
+    ? (everyMin >= 60 ? `toutes les ${Math.round(everyMin/60)} h` : `toutes les ${everyMin} min`)
+    : 'cadence personnalisée';
+  let lastInfo = '<span style="color:var(--text3)">Aucune exécution enregistrée</span>';
+  if (lastRun) {
+    const d = lastRun.date ? new Date(lastRun.date * 1000) : null;
+    const ago = d ? _formatAgo(d) : '';
+    const hour = d ? _formatHour(d) : '';
+    const status = parseInt(lastRun.status);
+    const codeOk = lastRun.httpStatus >= 200 && lastRun.httpStatus < 300;
+    const codeBadge = codeOk
+      ? `<span style="background:#DCFCE7;color:#166534;padding:2px 6px;border-radius:4px;font-weight:600">${lastRun.httpStatus}</span>`
+      : `<span style="background:#FEE2E2;color:#B91C1C;padding:2px 6px;border-radius:4px;font-weight:600">${lastRun.httpStatus||'?'}</span>`;
+    lastInfo = `Dernière exécution ${ago} (${hour}) · HTTP ${codeBadge}`;
+  }
+  // Sélecteur de cadence
+  const choices = [5, 10, 15, 20, 30, 60];
+  const options = choices.map(n => {
+    const lbl = n >= 60 ? `${Math.round(n/60)} h` : `${n} min`;
+    return `<option value="${n}"${everyMin===n?' selected':''}>Toutes les ${lbl}</option>`;
+  }).join('');
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+      <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${stateColor}"></span>
+      <strong style="color:${stateColor}">${stateLabel} — cron-job.org, ${cadenceLabel}</strong>
+      <button class="btn btn-ghost btn-xs" onclick="_cjRefresh()" title="Rafraîchir">↻</button>
+      <button class="btn ${enabled?'btn-ghost':'btn-primary'} btn-xs" onclick="_cjToggle(${!enabled})" style="margin-left:auto">${enabled?'⏸️ Pause':'▶ Reprendre'}</button>
+    </div>
+    <div style="font-size:11px;color:var(--text3);margin-bottom:8px">${lastInfo}</div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label style="font-size:11px;color:var(--text3)">Modifier la cadence :</label>
+      <select class="form-input" id="cj-every" style="width:auto;font-size:12px;padding:4px 8px">${options}</select>
+      <button class="btn btn-primary btn-xs" onclick="_cjApplyEvery()">Appliquer</button>
+    </div>`;
+}
+async function _cjRefresh(){ _cjCache = null; await _renderCronExternalLine(); }
+async function _cjToggle(enabled){
+  try {
+    await cjSetEnabled(enabled);
+    toast(enabled ? '▶ Cron repris' : '⏸️ Cron en pause');
+    await _cjRefresh();
+  } catch(e){ toast(e.message||e, 'error'); }
+}
+async function _cjApplyEvery(){
+  const n = parseInt(document.getElementById('cj-every').value) || 15;
+  try {
+    await cjSetEveryMinutes(n);
+    toast(`Cadence mise à ${n >= 60 ? (n/60) + ' h' : n + ' min'}`);
+    await _cjRefresh();
+  } catch(e){ toast(e.message||e, 'error'); }
 }
 
 function renderArticles(el){
@@ -8480,6 +8693,8 @@ function renderArticles(el){
   // Re-peint l'indicateur « dernière sync » à partir des données déjà en cache
   // (sinon le re-render de l'onglet écraserait le contenu injecté par le listener).
   if (typeof _renderLastSyncLine === 'function') _renderLastSyncLine();
+  // Encart « État du cron externe » (cron-job.org)
+  if (typeof _renderCronExternalLine === 'function') _renderCronExternalLine();
 }
 
 async function addArticle(){
