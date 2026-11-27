@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- TourMaG Widget — build 2026-11-27 : tri articles corrigé (orderBy client + parse dates FR + respect ordre manuel) -->
+<!-- TourMaG Widget — build 2026-11-27-B : tri articles 100% par date (parse dates FR, limit Firestore 200) -->
 <html lang="fr">
 <head>
 <meta charset="UTF-8">
@@ -183,7 +183,7 @@ firebase.initializeApp({
   projectId:"tourmag-live"
 });
 const db=firebase.firestore();
-console.log('[TourMaG Widget] build 2026-11-27 — tri articles aligné sur le front');
+console.log('[TourMaG Widget] build 2026-11-27-B — tri articles 100% par date (ignore order), limite 200 docs');
 
 // Helper : convertit un champ date Firestore/divers en timestamp comparable.
 // Gère aussi les dates texte françaises du type "26 nov. 2026" (format RSS fr-FR).
@@ -201,19 +201,15 @@ function _wTs(v){
     return 0;
   }catch(e){ return 0; }
 }
-// Tri des articles : ordre manuel (champ `order`) d'abord, puis date desc.
-// Priorité date : created_at > date texte FR > imported_at. Même logique que le front.
+// Tri des articles pour le widget : UNIQUEMENT par date desc.
+// On ignore volontairement le champ `order` (ordre manuel admin) : sur un encart
+// homepage, on veut toujours les articles les plus récents en tête. Le champ `order`
+// reste utile côté dashboard/front où l'édition manuelle a du sens.
+// Priorité date : created_at > date texte FR > imported_at.
 function _wSortArticles(arr){
   if(!Array.isArray(arr)) return arr||[];
-  const hasOrder = a => a && a.order!=null && a.order!=='' && !isNaN(parseInt(a.order));
-  const dateOf   = a => _wTs(a.created_at) || _wTs(a.date) || _wTs(a.imported_at);
-  return arr.slice().sort((a,b)=>{
-    const ao=hasOrder(a), bo=hasOrder(b);
-    if(ao && bo) return parseInt(a.order)-parseInt(b.order);
-    if(ao && !bo) return -1;
-    if(!ao && bo) return 1;
-    return dateOf(b)-dateOf(a);
-  });
+  const dateOf = a => _wTs(a.created_at) || _wTs(a.date) || _wTs(a.imported_at);
+  return arr.slice().sort((a,b) => dateOf(b)-dateOf(a));
 }
 // Formate un champ date Firestore/divers en heure HH:MM (comme le dashboard)
 function _wFmtTime(v){ try{ const d=v?.toDate?v.toDate():(v?new Date(v):null); return d&&!isNaN(d)?d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'}):''; }catch(e){ return ''; } }
@@ -674,10 +670,11 @@ async function init(){
       ec.collection('citations').get(),
       ec.collection('timeline').get(),
       ec.collection('live').orderBy('time','desc').limit(10).get(),
-      // On tire plus large (50) sans orderBy Firestore : les articles RSS anciens n'ont pas
+      // On tire 200 docs sans orderBy Firestore : les articles RSS anciens n'ont pas
       // tous `created_at`, et Firestore avec orderBy exclurait silencieusement ces docs.
-      // Le tri est fait côté client par _wSortArticles (respect de l'ordre manuel + date).
-      ec.collection('articles').limit(50).get(),
+      // Sans orderBy, Firestore utilise l'ordre interne (__name__) : avec 200 on est sûr
+      // d'embarquer les articles récents dans le lot. Le tri par date est fait côté client.
+      ec.collection('articles').limit(200).get(),
       db.collection('journalists').get().catch(()=>null)
     ]);
     if(!evS.exists){document.getElementById('encart').innerHTML='<div class="er-loading">Événement introuvable</div>';return;}
