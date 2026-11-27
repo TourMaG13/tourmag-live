@@ -8102,16 +8102,6 @@ function _renderRssSyncCard(ev){
       <span style="color:var(--text3)">Chargement du cron externe…</span>
     </div>
 
-    <div class="form-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-        <input type="checkbox" id="rss-sync-enabled" ${cfg.enabled?'checked':''} style="width:16px;height:16px" onchange="(function(on){var b=document.getElementById('rss-browser-cadences');if(b)b.style.display=on?'':'none';var t=document.getElementById('rss-trigger-gh-wrap');if(t)t.style.display=on?'':'none';})(this.checked)">
-        <span>Activer le rafraîchissement auto côté admin <em style="font-weight:400;color:var(--text3);font-size:11px">(utile si cron-job.org n'est pas configuré)</em></span>
-      </label>
-      <label id="rss-trigger-gh-wrap" style="${cfg.enabled?'':'display:none;'}display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px;padding:8px 12px;background:#FEF3C7;border:1px solid #FDE68A;border-radius:6px;width:100%;box-sizing:border-box">
-        <input type="checkbox" id="rss-sync-trigger-gh" ${cfg.alsoTriggerGithub?'checked':''} style="width:16px;height:16px;margin-top:2px">
-        <span><strong>🚀 Déclencher aussi le script GitHub automatiquement</strong><div style="font-size:11px;color:var(--text3);margin-top:3px;font-weight:400">À chaque cycle de rafraîchissement, l'admin déclenche en silence le workflow GitHub Actions. Utile si ton cron GitHub n'est pas fiable.</div></span>
-      </label>
-    </div>
 
     <div style="padding:14px;border:1px solid var(--border);border-radius:10px;background:#FAFBFC;margin-top:10px">
       <div style="font-size:12px;font-weight:700;color:var(--text);text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px">📅 Plage du live</div>
@@ -8142,20 +8132,7 @@ function _renderRssSyncCard(ev){
       ${_rssSyncWindowSummary(cfg)}
     </div>
 
-    <div class="form-row-inline" id="rss-browser-cadences" style="margin-top:14px;${cfg.enabled?'':'display:none'}">
-      <div class="form-row" style="max-width:260px">
-        <label class="form-label">Cadence navigateur pendant le live (min)</label>
-        <input type="number" class="form-input" id="rss-sync-int-live" value="${cfg.intervalLive}" min="1" max="1440" style="width:120px">
-        <div style="font-size:10px;color:var(--text3);margin-top:2px">S'applique quand ton admin est ouvert, dans la plage du live.</div>
-      </div>
-      <div class="form-row" style="max-width:260px">
-        <label class="form-label">Cadence navigateur hors live (min)</label>
-        <input type="number" class="form-input" id="rss-sync-int-off" value="${cfg.intervalOffline}" min="1" max="1440" style="width:120px">
-        <div style="font-size:10px;color:var(--text3);margin-top:2px">S'applique quand ton admin est ouvert, hors plage du live.</div>
-      </div>
-    </div>
-
-    <div class="form-row-inline" style="margin-top:14px;padding-top:14px;border-top:1px dashed var(--border)">
+    <div class="form-row-inline" style="margin-top:14px">
       <div class="form-row" style="max-width:280px">
         <label class="form-label">⏰ Cadence cron externe <strong>pendant le live</strong> (min)</label>
         <input type="number" class="form-input" id="rss-sync-cron-live" value="${cfg.cronIntervalLive}" min="1" max="1440" style="width:120px">
@@ -8175,17 +8152,21 @@ function _renderRssSyncCard(ev){
 }
 
 async function saveRssSyncConfig(){
+  // Les champs navigateur (enabled, intervalLive, intervalOffline, alsoTriggerGithub)
+  // ne sont plus dans l'UI — on conserve leurs valeurs précédentes pour rétro-compat.
+  const ev0 = eventsData.find(e => e.id === currentEventId);
+  const prev = (ev0 && ev0.rssSync) || {};
   const cfg = {
-    enabled:             !!document.getElementById('rss-sync-enabled').checked,
+    enabled:             !!prev.enabled,
     dateStart:           document.getElementById('rss-sync-date-start').value || '',
     dateEnd:             document.getElementById('rss-sync-date-end').value   || '',
     hourStart:           document.getElementById('rss-sync-hour-start').value || '09:00',
     hourEnd:             document.getElementById('rss-sync-hour-end').value   || '18:00',
-    intervalLive:        parseInt(document.getElementById('rss-sync-int-live').value) || 20,
-    intervalOffline:     parseInt(document.getElementById('rss-sync-int-off').value)  || 60,
+    intervalLive:        parseInt(prev.intervalLive)    || 20,
+    intervalOffline:     parseInt(prev.intervalOffline) || 60,
     cronIntervalLive:    parseInt(document.getElementById('rss-sync-cron-live').value) || 15,
     cronIntervalOffline: parseInt(document.getElementById('rss-sync-cron-off').value)  || 360,
-    alsoTriggerGithub:   !!document.getElementById('rss-sync-trigger-gh').checked
+    alsoTriggerGithub:   !!prev.alsoTriggerGithub
   };
   // Si une seule des deux dates est renseignée, on aligne l'autre pour cohérence
   if (cfg.dateStart && !cfg.dateEnd) cfg.dateEnd = cfg.dateStart;
