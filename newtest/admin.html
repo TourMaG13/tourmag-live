@@ -14300,6 +14300,11 @@ function renderWidgetClassique(el,ev,baseUrl,frontUrl,widgetUrl,iframeId){
       </div>`;
     })()}
 
+    <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border)"><label class="form-label" style="margin-bottom:10px;display:block">🖼️ Image de couverture (colonne de gauche)</label>
+      <div class="form-row"><label class="form-label">URL de l'image</label><div style="display:flex;gap:6px;align-items:flex-end"><input class="form-input" id="w-cover-url" value="${(ev.widgetCoverImage||'').replace(/"/g,'&quot;')}" placeholder="https://..." style="flex:1">${mkMediaPickerBtn('w-cover-url')}${mkUploadBtn('w-cover-url')}</div><div style="font-size:10px;color:var(--text3);margin-top:3px">Quand renseignée, une colonne de gauche s'ajoute au widget avec cette image en pleine hauteur. Laisser vide pour désactiver.</div></div>
+      <div class="form-row"><label class="form-label">Copyright / crédit photo</label><input class="form-input" id="w-cover-credit" value="${(ev.widgetCoverCredit||'').replace(/"/g,'&quot;')}" placeholder="© Nom du photographe / Agence"><div style="font-size:10px;color:var(--text3);margin-top:3px">Affiché en surimpression en bas de l'image, discret.</div></div>
+    </div>
+
     <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border)"><label class="form-label" style="margin-bottom:10px;display:block">Zone personnalisable (sous la frise)</label>
       <div class="form-row"><label class="form-label">Texte (optionnel)</label><textarea class="form-input" id="w-footer-text" rows="3" placeholder="Ex: Retrouvez toute l'actualité du salon en direct sur TourMaG.com…" style="resize:vertical">${(ev.widgetFooterText||'').replace(/</g,'&lt;')}</textarea></div>
       <div class="form-row-inline">
@@ -14484,7 +14489,9 @@ async function saveWidgetConfig(){
     widgetFooterBtnLabel:document.getElementById('w-footer-btn-label').value.trim(),
     widgetFooterBtnUrl:document.getElementById('w-footer-btn-url').value.trim(),
     widgetFooterColor:document.getElementById('w-footer-color').value,
-    widgetFooterLayout:document.getElementById('w-footer-layout').value
+    widgetFooterLayout:document.getElementById('w-footer-layout').value,
+    widgetCoverImage:((document.getElementById('w-cover-url')||{}).value||'').trim(),
+    widgetCoverCredit:((document.getElementById('w-cover-credit')||{}).value||'').trim()
   };
   if(widgetConfig){
     // Le CTA propre à l'encart (peut différer par preset)
