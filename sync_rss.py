@@ -39,6 +39,8 @@ import requests
 import firebase_admin
 from firebase_admin import credentials, firestore
 
+CRONJOB_API_BASE = 'https://api.cron-job.org'
+
 # ── Logging ──────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -493,6 +495,91 @@ def backfill_created_at(db):
     log.info(f"🔧 Backfill terminé — {total_patched} article(s) mis à jour")
 
 
+# ── Ajustement automatique de la cadence cron-job.org ──
+def _adjust_cronjob_cadence(db):
+    """Agrège la cadence souhaitée pour TOUS les events actifs (prend la minimale)
+    et met à jour cron-job.org via son API si elle diffère de la cadence actuelle.
+    Appelle les 2 secrets : CRONJOB_API_KEY et CRONJOB_JOB_ID. Silencieux si absents."""
+    api_key = os.environ.get('CRONJOB_API_KEY')
+    job_id  = os.environ.get('CRONJOB_JOB_ID')
+    if not api_key or not job_id:
+        return  # non configuré
+
+    # Calcule la cadence minimale souhaitée sur tous les events actifs
+    min_cadence = None
+    for ev_doc in db.collection('events').stream():
+        data = ev_doc.to_dict() or {}
+        if (data.get('status') or '').lower() == 'ended':
+            continue
+        rss_sync = data.get('rssSync') or {}
+        live = event_is_live_now(data)
+        c_live = int(rss_sync.get('cronIntervalLive') or 15)
+        c_off  = int(rss_sync.get('cronIntervalOffline') or 360)
+        cadence = c_live if live else c_off
+        if cadence and (min_cadence is None or cadence < min_cadence):
+            min_cadence = cadence
+
+    if not min_cadence or min_cadence < 1:
+        return
+
+    try:
+        # Récupère la cadence actuellement configurée
+        headers = {
+            'Authorization': 'Bearer ' + api_key,
+            'Content-Type':  'application/json'
+        }
+        r = requests.get(f'{CRONJOB_API_BASE}/jobs/{job_id}', headers=headers, timeout=10)
+        if not r.ok:
+            log.warning(f"   ⚠ cron-job.org GET job échec HTTP {r.status_code}")
+            return
+        job = r.json().get('jobDetails') or r.json().get('job') or r.json()
+        sched = (job or {}).get('schedule') or {}
+        current_mins = sorted([m for m in (sched.get('minutes') or []) if m >= 0])
+        current_cadence = None
+        if len(current_mins) == 1:
+            # 1 valeur + hours=[-1] → "toutes les 60 min"
+            if (sched.get('hours') or [-1]) == [-1]:
+                current_cadence = 60
+        elif len(current_mins) >= 2:
+            current_cadence = current_mins[1] - current_mins[0]
+
+        if current_cadence == min_cadence:
+            return  # Rien à faire
+
+        # Construit la nouvelle schedule
+        if min_cadence >= 60:
+            mins = [0]
+            # Pour > 60 min, on garde hours=[-1] et on exécute la 1re minute de chaque Nth heure
+            # cron-job.org ne supporte pas directement "toutes les N heures" si N > 1 et N < 24
+            # → on fallback sur minutes=[0] + hours=[-1] = toutes les heures pour N=60
+            # → pour >60, on choisit un intervalle d'heures qui divise 24
+            if min_cadence > 60:
+                h_step = max(1, int(round(min_cadence / 60)))
+                hours = [h for h in range(0, 24, h_step)]
+            else:
+                hours = [-1]
+        else:
+            mins = list(range(0, 60, min_cadence))
+            hours = [-1]
+
+        new_schedule = {
+            'timezone': 'Europe/Paris',
+            'hours':    hours,
+            'mdays':    [-1],
+            'minutes':  mins,
+            'months':   [-1],
+            'wdays':    [-1]
+        }
+        patch = {'job': {'schedule': new_schedule}}
+        r2 = requests.patch(f'{CRONJOB_API_BASE}/jobs/{job_id}', headers=headers, json=patch, timeout=10)
+        if r2.ok:
+            log.info(f"   ⏰ Cadence cron-job.org ajustée : {current_cadence} → {min_cadence} min")
+        else:
+            log.warning(f"   ⚠ cron-job.org PATCH échec HTTP {r2.status_code}: {r2.text[:200]}")
+    except Exception as e:
+        log.warning(f"   ⚠ Ajustement cron-job.org impossible : {e}")
+
+
 # ── Main ─────────────────────────────────────────────────────────────
 def main():
     log.info("═══ sync_rss.py — Import RSS TourMaG Live ═══")
@@ -531,6 +618,12 @@ def main():
         log.info("   (burst désactivé par config)")
     else:
         log.info("   Aucun événement en cours — exit immédiat (cadence normale 15 min)")
+
+    # Ajustement automatique de la cadence cron-job.org (si configuré)
+    try:
+        _adjust_cronjob_cadence(db)
+    except Exception as e:
+        log.warning(f"   ⚠ _adjust_cronjob_cadence a planté : {e}")
 
     log.info(f"═══ Terminé — {total} articles importés sur {event_count} événement(s), {burst_runs} burst run(s) ═══")
 
