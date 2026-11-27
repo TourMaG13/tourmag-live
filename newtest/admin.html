@@ -2784,26 +2784,30 @@ var _liveAutoCurrentDelay = 0;  // mémorise la cadence active pour détecter un
 
 // Paramètres par défaut si l'event n'a pas (encore) de section rssSync
 const DEFAULT_RSS_SYNC = {
-  enabled: true,
+  enabled: false,         // désactivé par défaut (cron-job.org fait le job)
   dateStart: '',          // YYYY-MM-DD ; vide = pas de plage de live
   dateEnd:   '',          // YYYY-MM-DD ; vide = idem
   hourStart: '09:00',
   hourEnd:   '18:00',
-  intervalLive:    20,    // minutes
-  intervalOffline: 60,    // minutes
-  alsoTriggerGithub: false // si true + PAT configuré : l'admin déclenche aussi le workflow GitHub à chaque cycle
+  intervalLive:    20,    // minutes — navigateur
+  intervalOffline: 60,    // minutes — navigateur
+  cronIntervalLive:    15,   // minutes — cron-job.org pendant le live
+  cronIntervalOffline: 360,  // minutes — cron-job.org hors live (6h)
+  alsoTriggerGithub: false
 };
 function _getRssSyncCfg(ev){
   const c = (ev && ev.rssSync) || {};
   return {
-    enabled:           c.enabled !== false,
-    dateStart:         c.dateStart || DEFAULT_RSS_SYNC.dateStart,
-    dateEnd:           c.dateEnd   || DEFAULT_RSS_SYNC.dateEnd,
-    hourStart:         c.hourStart || DEFAULT_RSS_SYNC.hourStart,
-    hourEnd:           c.hourEnd   || DEFAULT_RSS_SYNC.hourEnd,
-    intervalLive:      parseInt(c.intervalLive)    || DEFAULT_RSS_SYNC.intervalLive,
-    intervalOffline:   parseInt(c.intervalOffline) || DEFAULT_RSS_SYNC.intervalOffline,
-    alsoTriggerGithub: !!c.alsoTriggerGithub
+    enabled:             c.enabled === true,
+    dateStart:           c.dateStart || DEFAULT_RSS_SYNC.dateStart,
+    dateEnd:             c.dateEnd   || DEFAULT_RSS_SYNC.dateEnd,
+    hourStart:           c.hourStart || DEFAULT_RSS_SYNC.hourStart,
+    hourEnd:             c.hourEnd   || DEFAULT_RSS_SYNC.hourEnd,
+    intervalLive:        parseInt(c.intervalLive)        || DEFAULT_RSS_SYNC.intervalLive,
+    intervalOffline:     parseInt(c.intervalOffline)     || DEFAULT_RSS_SYNC.intervalOffline,
+    cronIntervalLive:    parseInt(c.cronIntervalLive)    || DEFAULT_RSS_SYNC.cronIntervalLive,
+    cronIntervalOffline: parseInt(c.cronIntervalOffline) || DEFAULT_RSS_SYNC.cronIntervalOffline,
+    alsoTriggerGithub:   !!c.alsoTriggerGithub
   };
 }
 // Renvoie true si l'instant présent est DANS la plage date+horaire du live.
@@ -2875,7 +2879,13 @@ function _ensureLiveAutoRefresh(){
 // Re-évalue la cadence à chaque changement de visibilité d'onglet
 document.addEventListener('visibilitychange', () => { if (!document.hidden) _ensureLiveAutoRefresh(); });
 // Et une re-évaluation toutes les minutes pour attraper le franchissement de la plage horaire
-setInterval(() => { if (!document.hidden) _ensureLiveAutoRefresh(); }, 60000);
+setInterval(() => {
+  if (document.hidden) return;
+  _ensureLiveAutoRefresh();
+  // Ajuste aussi la cadence cron-job.org sur transition live↔offline (admin ouvert)
+  const ev = (eventsData||[]).find(e => e.id === currentEventId);
+  if (typeof _applyCronCadenceForContext === 'function') _applyCronCadenceForContext(ev);
+}, 60000);
 
 // ==================== APPARENCE ====================
 const FONT_LIST = [
@@ -8094,12 +8104,12 @@ function _renderRssSyncCard(ev){
 
     <div class="form-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-        <input type="checkbox" id="rss-sync-enabled" ${cfg.enabled?'checked':''} style="width:16px;height:16px">
-        <span>Activer le rafraîchissement auto côté admin</span>
+        <input type="checkbox" id="rss-sync-enabled" ${cfg.enabled?'checked':''} style="width:16px;height:16px" onchange="(function(on){var b=document.getElementById('rss-browser-cadences');if(b)b.style.display=on?'':'none';var t=document.getElementById('rss-trigger-gh-wrap');if(t)t.style.display=on?'':'none';})(this.checked)">
+        <span>Activer le rafraîchissement auto côté admin <em style="font-weight:400;color:var(--text3);font-size:11px">(utile si cron-job.org n'est pas configuré)</em></span>
       </label>
-      <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px;padding:8px 12px;background:#FEF3C7;border:1px solid #FDE68A;border-radius:6px;width:100%;box-sizing:border-box">
+      <label id="rss-trigger-gh-wrap" style="${cfg.enabled?'':'display:none;'}display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:13px;padding:8px 12px;background:#FEF3C7;border:1px solid #FDE68A;border-radius:6px;width:100%;box-sizing:border-box">
         <input type="checkbox" id="rss-sync-trigger-gh" ${cfg.alsoTriggerGithub?'checked':''} style="width:16px;height:16px;margin-top:2px">
-        <span><strong>🚀 Déclencher aussi le script GitHub automatiquement</strong><div style="font-size:11px;color:var(--text3);margin-top:3px;font-weight:400">À chaque cycle de rafraîchissement, l'admin déclenche en silence le workflow GitHub Actions. Utile si ton cron GitHub n'est pas fiable. Nécessite une config GitHub (bouton ⚙ dans l'indicateur « Dernière sync » plus bas).</div></span>
+        <span><strong>🚀 Déclencher aussi le script GitHub automatiquement</strong><div style="font-size:11px;color:var(--text3);margin-top:3px;font-weight:400">À chaque cycle de rafraîchissement, l'admin déclenche en silence le workflow GitHub Actions. Utile si ton cron GitHub n'est pas fiable.</div></span>
       </label>
     </div>
 
@@ -8132,16 +8142,29 @@ function _renderRssSyncCard(ev){
       ${_rssSyncWindowSummary(cfg)}
     </div>
 
-    <div class="form-row-inline" style="margin-top:14px">
+    <div class="form-row-inline" id="rss-browser-cadences" style="margin-top:14px;${cfg.enabled?'':'display:none'}">
       <div class="form-row" style="max-width:260px">
-        <label class="form-label">Cadence pendant le live (min)</label>
+        <label class="form-label">Cadence navigateur pendant le live (min)</label>
         <input type="number" class="form-input" id="rss-sync-int-live" value="${cfg.intervalLive}" min="1" max="1440" style="width:120px">
-        <div style="font-size:10px;color:var(--text3);margin-top:2px">Appliquée quand l'instant présent tombe dans la plage ci-dessus.</div>
+        <div style="font-size:10px;color:var(--text3);margin-top:2px">S'applique quand ton admin est ouvert, dans la plage du live.</div>
       </div>
       <div class="form-row" style="max-width:260px">
-        <label class="form-label">Cadence hors live (min)</label>
+        <label class="form-label">Cadence navigateur hors live (min)</label>
         <input type="number" class="form-input" id="rss-sync-int-off" value="${cfg.intervalOffline}" min="1" max="1440" style="width:120px">
-        <div style="font-size:10px;color:var(--text3);margin-top:2px">Appliquée le reste du temps.</div>
+        <div style="font-size:10px;color:var(--text3);margin-top:2px">S'applique quand ton admin est ouvert, hors plage du live.</div>
+      </div>
+    </div>
+
+    <div class="form-row-inline" style="margin-top:14px;padding-top:14px;border-top:1px dashed var(--border)">
+      <div class="form-row" style="max-width:280px">
+        <label class="form-label">⏰ Cadence cron externe <strong>pendant le live</strong> (min)</label>
+        <input type="number" class="form-input" id="rss-sync-cron-live" value="${cfg.cronIntervalLive}" min="1" max="1440" style="width:120px">
+        <div style="font-size:10px;color:var(--text3);margin-top:2px">cron-job.org tournera à cette cadence quand on est dans la plage du live.</div>
+      </div>
+      <div class="form-row" style="max-width:280px">
+        <label class="form-label">⏰ Cadence cron externe <strong>hors live</strong> (min)</label>
+        <input type="number" class="form-input" id="rss-sync-cron-off" value="${cfg.cronIntervalOffline}" min="1" max="1440" style="width:120px">
+        <div style="font-size:10px;color:var(--text3);margin-top:2px">cron-job.org tournera à cette cadence le reste du temps. Ex: 360 = 6h.</div>
       </div>
     </div>
 
@@ -8153,14 +8176,16 @@ function _renderRssSyncCard(ev){
 
 async function saveRssSyncConfig(){
   const cfg = {
-    enabled:           !!document.getElementById('rss-sync-enabled').checked,
-    dateStart:         document.getElementById('rss-sync-date-start').value || '',
-    dateEnd:           document.getElementById('rss-sync-date-end').value   || '',
-    hourStart:         document.getElementById('rss-sync-hour-start').value || '09:00',
-    hourEnd:           document.getElementById('rss-sync-hour-end').value   || '18:00',
-    intervalLive:      parseInt(document.getElementById('rss-sync-int-live').value) || 20,
-    intervalOffline:   parseInt(document.getElementById('rss-sync-int-off').value)  || 60,
-    alsoTriggerGithub: !!document.getElementById('rss-sync-trigger-gh').checked
+    enabled:             !!document.getElementById('rss-sync-enabled').checked,
+    dateStart:           document.getElementById('rss-sync-date-start').value || '',
+    dateEnd:             document.getElementById('rss-sync-date-end').value   || '',
+    hourStart:           document.getElementById('rss-sync-hour-start').value || '09:00',
+    hourEnd:             document.getElementById('rss-sync-hour-end').value   || '18:00',
+    intervalLive:        parseInt(document.getElementById('rss-sync-int-live').value) || 20,
+    intervalOffline:     parseInt(document.getElementById('rss-sync-int-off').value)  || 60,
+    cronIntervalLive:    parseInt(document.getElementById('rss-sync-cron-live').value) || 15,
+    cronIntervalOffline: parseInt(document.getElementById('rss-sync-cron-off').value)  || 360,
+    alsoTriggerGithub:   !!document.getElementById('rss-sync-trigger-gh').checked
   };
   // Si une seule des deux dates est renseignée, on aligne l'autre pour cohérence
   if (cfg.dateStart && !cfg.dateEnd) cfg.dateEnd = cfg.dateStart;
@@ -8176,10 +8201,38 @@ async function saveRssSyncConfig(){
     if (ev) ev.rssSync = cfg;
     toast('Configuration enregistrée');
     _ensureLiveAutoRefresh();
+    // Applique la bonne cadence cron-job.org selon le contexte (live / pas live)
+    _applyCronCadenceForContext(ev);
     renderTab();
   } catch(e) {
     toast('Erreur : ' + (e.message||e), 'error');
   }
+}
+
+// Applique à cron-job.org la cadence voulue en fonction du contexte actuel
+// (live / pas live) pour tous les events. Prend la cadence minimale.
+async function _applyCronCadenceForContext(ev){
+  const cj = _cjCfgRead();
+  if (!cj.apiKey || !cj.jobId) return;
+  // Agrège la cadence idéale sur tous les events
+  let minCadence = Infinity;
+  (eventsData || []).forEach(e => {
+    if ((e.status || '') === 'ended') return;
+    const c = _getRssSyncCfg(e);
+    const live = _isLiveNow(e, c);
+    const cadence = live ? c.cronIntervalLive : c.cronIntervalOffline;
+    if (cadence && cadence < minCadence) minCadence = cadence;
+  });
+  if (!isFinite(minCadence) || minCadence < 1) return;
+  try {
+    const job = (await cjGetJob());
+    const current = _cjInferMinutes((job && job.jobDetails) || job);
+    if (current === minCadence) return; // déjà bon
+    await cjSetEveryMinutes(minCadence);
+    toast(`⏰ Cadence cron-job.org ajustée à ${minCadence >= 60 ? (minCadence/60)+' h' : minCadence+' min'}`);
+    _cjCache = null;
+    _renderCronExternalLine();
+  } catch(e){ console.warn('[cron auto-adjust]', e); }
 }
 
 // ── Indicateur « dernière sync » ──
