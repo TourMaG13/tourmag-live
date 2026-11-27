@@ -8575,12 +8575,6 @@ function _renderCjCard(box, job, lastRun){
       : `<span style="background:#FEE2E2;color:#B91C1C;padding:2px 6px;border-radius:4px;font-weight:600">${lastRun.httpStatus||'?'}</span>`;
     lastInfo = `Dernière exécution ${ago} (${hour}) · HTTP ${codeBadge}`;
   }
-  // Sélecteur de cadence
-  const choices = [5, 10, 15, 20, 30, 60];
-  const options = choices.map(n => {
-    const lbl = n >= 60 ? `${Math.round(n/60)} h` : `${n} min`;
-    return `<option value="${n}"${everyMin===n?' selected':''}>Toutes les ${lbl}</option>`;
-  }).join('');
   box.innerHTML = `
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
       <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${stateColor}"></span>
@@ -8588,26 +8582,13 @@ function _renderCjCard(box, job, lastRun){
       <button class="btn btn-ghost btn-xs" onclick="_cjRefresh()" title="Rafraîchir">↻</button>
       <button class="btn ${enabled?'btn-ghost':'btn-primary'} btn-xs" onclick="_cjToggle(${!enabled})" style="margin-left:auto">${enabled?'⏸️ Pause':'▶ Reprendre'}</button>
     </div>
-    <div style="font-size:11px;color:var(--text3);margin-bottom:8px">${lastInfo}</div>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <label style="font-size:11px;color:var(--text3)">Modifier la cadence :</label>
-      <select class="form-input" id="cj-every" style="width:auto;font-size:12px;padding:4px 8px">${options}</select>
-      <button class="btn btn-primary btn-xs" onclick="_cjApplyEvery()">Appliquer</button>
-    </div>`;
+    <div style="font-size:11px;color:var(--text3)">${lastInfo}</div>`;
 }
 async function _cjRefresh(){ _cjCache = null; await _renderCronExternalLine(); }
 async function _cjToggle(enabled){
   try {
     await cjSetEnabled(enabled);
     toast(enabled ? '▶ Cron repris' : '⏸️ Cron en pause');
-    await _cjRefresh();
-  } catch(e){ toast(e.message||e, 'error'); }
-}
-async function _cjApplyEvery(){
-  const n = parseInt(document.getElementById('cj-every').value) || 15;
-  try {
-    await cjSetEveryMinutes(n);
-    toast(`Cadence mise à ${n >= 60 ? (n/60) + ' h' : n + ' min'}`);
     await _cjRefresh();
   } catch(e){ toast(e.message||e, 'error'); }
 }
