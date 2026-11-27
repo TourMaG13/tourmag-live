@@ -136,14 +136,17 @@ def extract_author(entry, feed_label=''):
 # ── Date de publication (datetime timezone-aware) ────────────────────
 def get_published_datetime(entry):
     """Retourne un datetime timezone-aware représentant la date de publication
-    de l'article. Utilisé pour `created_at` (trié côté admin/front) et fallback now."""
+    de l'article, ou None si non parsable. Utilisé pour `created_at`.
+    IMPORTANT : on renvoie None en fallback plutôt que now(), sinon un article
+    ancien dont le flux RSS ne donne pas de pubDate correcte serait trié
+    à la date du jour (= en haut), ce qui est faux."""
     parsed = getattr(entry, 'published_parsed', None) or getattr(entry, 'updated_parsed', None)
     if parsed:
         try:
             return datetime(*parsed[:6], tzinfo=timezone.utc)
         except Exception:
             pass
-    return datetime.now(timezone.utc)
+    return None
 
 # ── Date formatée ────────────────────────────────────────────────────
 def format_date(entry):
@@ -317,6 +320,8 @@ def process_event(db, event_ref, event_data):
 
                 # Date de publication parsée (datetime UTC) → Firestore la stocke en Timestamp.
                 # C'est elle qui pilote le tri côté admin/front (champ `created_at`).
+                # Si non parsable (pub_dt == None), on omet le champ : le tri utilisera
+                # la date texte FR, plus fiable que l'heure d'import.
                 pub_dt = get_published_datetime(entry)
 
                 article = {
@@ -327,9 +332,10 @@ def process_event(db, event_ref, event_data):
                     'date': format_date(entry),
                     'source': 'rss',
                     'rss_feed': feed_url,
-                    'created_at': pub_dt,          # ← tri chronologique fiable (admin + front)
                     'imported_at': firestore.SERVER_TIMESTAMP
                 }
+                if pub_dt is not None:
+                    article['created_at'] = pub_dt   # tri chronologique fiable
                 if feed_label == '_brandnews':
                     article['brandnews_feed'] = feed_url
 
