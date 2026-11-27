@@ -29,6 +29,10 @@ import time
 import hashlib
 import logging
 from datetime import datetime, timezone, date
+try:
+    from zoneinfo import ZoneInfo  # Python 3.9+
+except ImportError:
+    ZoneInfo = None
 
 import feedparser
 import requests
@@ -165,25 +169,65 @@ def format_date(entry):
     return f"{now.day} {months_fr[now.month]} {now.year}"
 
 # ── Détection "événement en cours" ───────────────────────────────────
+def _paris_now():
+    """Retourne le datetime actuel en heure de Paris (fallback UTC si zoneinfo indispo)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo('Europe/Paris'))
+        except Exception:
+            pass
+    # Fallback approximatif : UTC+1 (ignore DST)
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _hhmm_to_min(s):
+    try:
+        h, m = s.split(':')
+        return int(h) * 60 + int(m)
+    except Exception:
+        return None
+
+
 def event_is_live_now(event_data):
     """Vrai si l'événement est actuellement en cours, selon l'un des critères :
       1. status == 'live' (basculé à la main dans l'admin)
-      2. aujourd'hui dans la fenêtre d'une phase (phases[].dateStart/dateEnd)
-      3. aujourd'hui dans la fenêtre expedition.dateStart/dateEnd
-    Les dates sont stockées en ISO 'YYYY-MM-DD' côté admin, comparaison lexicographique."""
+      2. rssSync.dateStart/dateEnd + hourStart/hourEnd (carte Rafraîchissement auto)
+      3. aujourd'hui dans la fenêtre d'une phase (phases[].dateStart/dateEnd)
+      4. aujourd'hui dans la fenêtre expedition.dateStart/dateEnd"""
     if (event_data.get('status') or '').lower() == 'live':
         return True
 
-    today_iso = date.today().isoformat()  # 'YYYY-MM-DD' — comparable lexicographiquement
+    now_paris = _paris_now()
+    today_iso = now_paris.date().isoformat()  # 'YYYY-MM-DD'
+    now_min = now_paris.hour * 60 + now_paris.minute
 
-    # Phases
+    # 1. rssSync (défini dans l'admin, carte « Rafraîchissement automatique »)
+    rss_sync = event_data.get('rssSync') or {}
+    ds = (rss_sync.get('dateStart') or '').strip()
+    de = (rss_sync.get('dateEnd') or '').strip()
+    if ds and de and ds <= today_iso <= de:
+        hs = _hhmm_to_min((rss_sync.get('hourStart') or '00:00').strip())
+        he = _hhmm_to_min((rss_sync.get('hourEnd') or '23:59').strip())
+        if hs is not None and he is not None:
+            if he >= hs:
+                if hs <= now_min <= he:
+                    return True
+            else:
+                # Plage traversant minuit
+                if now_min >= hs or now_min <= he:
+                    return True
+        else:
+            # Pas d'horaires valides → plage de dates seule suffit
+            return True
+
+    # 2. Phases
     for phase in (event_data.get('phases') or []):
         ds = (phase.get('dateStart') or '').strip()
         de = (phase.get('dateEnd') or '').strip()
         if ds and de and ds <= today_iso <= de:
             return True
 
-    # Expédition
+    # 3. Expédition
     exp = event_data.get('expedition') or {}
     ds = (exp.get('dateStart') or '').strip()
     de = (exp.get('dateEnd') or '').strip()
